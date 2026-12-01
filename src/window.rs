@@ -111,11 +111,24 @@ impl Win {
         color_btn.set_tooltip_text(Some("Farbe"));
         let c = tools.color.get();
         color_btn.set_rgba(&gdk::RGBA::new(c.0, c.1, c.2, 1.0));
-        tb.append(&color_btn);
-        // Farbpalette für schnellen Zugriff
-        for (r, g, b, name) in [(0.95, 0.78, 0.05, "Gelb"), (0.2, 0.75, 0.3, "Grün"), (0.2, 0.5, 0.95, "Blau"), (0.9, 0.2, 0.2, "Rot"), (0.0, 0.0, 0.0, "Schwarz")] {
+        // Farbknopf + Aufklapp-Palette als verbundene Gruppe
+        let palette = gtk::Grid::builder().row_spacing(4).column_spacing(4).margin_top(4).margin_bottom(4).margin_start(4).margin_end(4).build();
+        let pal_pop = gtk::Popover::builder().child(&palette).build();
+        let pal_btn = gtk::MenuButton::builder().popover(&pal_pop).tooltip_text("Schnellfarben").build();
+        let color_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        color_group.add_css_class("linked");
+        color_group.append(&color_btn);
+        color_group.append(&pal_btn);
+        tb.append(&color_group);
+        let swatches = [
+            (0.98, 0.83, 0.1, "Gelb"), (1.0, 0.55, 0.1, "Orange"), (0.88, 0.15, 0.15, "Rot"), (0.9, 0.3, 0.6, "Pink"),
+            (0.2, 0.75, 0.3, "Grün"), (0.2, 0.5, 0.95, "Blau"), (0.55, 0.35, 0.85, "Violett"), (0.0, 0.0, 0.0, "Schwarz"),
+        ];
+        for (i, (r, g, b, name)) in swatches.into_iter().enumerate() {
             let sw = gtk::Button::builder().tooltip_text(name).css_classes(["flat", "swatch"]).build();
-            let da = gtk::DrawingArea::builder().content_width(14).content_height(14).build();
+            let pp = pal_pop.clone();
+            sw.connect_clicked(move |_| pp.popdown());
+            let da = gtk::DrawingArea::builder().content_width(18).content_height(18).build();
             da.set_draw_func(move |_, cr, w, h| {
                 cr.arc(w as f64 / 2.0, h as f64 / 2.0, w as f64 / 2.0, 0.0, std::f64::consts::TAU);
                 cr.set_source_rgb(r, g, b);
@@ -127,7 +140,7 @@ impl Win {
             sw.set_child(Some(&da));
             let cb = color_btn.clone();
             sw.connect_clicked(move |_| cb.set_rgba(&gdk::RGBA::new(r as f32, g as f32, b as f32, 1.0)));
-            tb.append(&sw);
+            palette.attach(&sw, (i % 4) as i32, (i / 4) as i32, 1, 1);
         }
         let width_spin = gtk::SpinButton::with_range(0.5, 20.0, 0.5);
         width_spin.set_value(tools.width.get() as f64);
@@ -514,12 +527,11 @@ impl Win {
             dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
             let w2 = Rc::downgrade(&w);
             dlg.connect_response(None, move |_, r| {
-                if r == "discard" {
-                    if let Some(w) = w2.upgrade() {
+                if r == "discard"
+                    && let Some(w) = w2.upgrade() {
                         w.docs.borrow_mut().clear();
                         w.window.destroy();
                     }
-                }
             });
             dlg.present(Some(&w.window));
             glib::Propagation::Stop
@@ -574,12 +586,11 @@ impl Win {
         let w = Rc::downgrade(self);
         self.page_entry.connect_activate(move |e| {
             let Some(w) = w.upgrade() else { return };
-            if let (Some(d), Ok(n)) = (w.current(), e.text().trim().parse::<usize>()) {
-                if n >= 1 && n <= d.page_count() {
+            if let (Some(d), Ok(n)) = (w.current(), e.text().trim().parse::<usize>())
+                && n >= 1 && n <= d.page_count() {
                     d.goto_page(n - 1, None);
                     d.canvas.grab_focus();
                 }
-            }
             w.update();
         });
 
@@ -591,11 +602,10 @@ impl Win {
             let rgb = Rgb(c.red(), c.green(), c.blue());
             t.color.set(rgb);
             // ausgewählte Annotation direkt umfärben
-            if let Some(d) = w.upgrade().and_then(|w| w.current()) {
-                if d.has_annot_selection() {
+            if let Some(d) = w.upgrade().and_then(|w| w.current())
+                && d.has_annot_selection() {
                     d.recolor_selected_annot(rgb);
                 }
-            }
         });
         let t = self.tools.clone();
         width_spin.connect_value_changed(move |s| t.width.set(s.value() as f32));
@@ -651,11 +661,10 @@ impl Win {
 
     fn continue_pending_close(self: &Rc<Self>) {
         let page = self.pending_close.borrow_mut().take();
-        if let Some(page) = page {
-            if self.doc_for_page(&page).is_some_and(|d| !d.is_dirty()) {
+        if let Some(page) = page
+            && self.doc_for_page(&page).is_some_and(|d| !d.is_dirty()) {
                 self.tabs.close_page(&page);
             }
-        }
     }
 
     // ---------- Speichern / Dateien ----------
@@ -699,14 +708,13 @@ impl Win {
         }
         let d = doc.clone();
         dlg.save(Some(&self.window), gio::Cancellable::NONE, move |res| {
-            if let Ok(f) = res {
-                if let Some(mut p) = f.path() {
+            if let Ok(f) = res
+                && let Some(mut p) = f.path() {
                     if p.extension().is_none() {
                         p.set_extension("pdf");
                     }
                     d.send(Cmd::Save { path: p, opts });
                 }
-            }
         });
     }
 
@@ -736,12 +744,11 @@ impl Win {
         let w = Rc::downgrade(self);
         let d = doc.clone();
         dlg.connect_response(None, move |_, r| {
-            if r == "ok" {
-                if let Some(w) = w.upgrade() {
+            if r == "ok"
+                && let Some(w) = w.upgrade() {
                     let opts = SaveOpts { password: Some(e1.text().to_string()) };
                     w.save_dialog(&d, opts, "Geschützt speichern unter");
                 }
-            }
         });
         dlg.present(Some(&self.window));
     }
@@ -894,11 +901,10 @@ impl Win {
             cr.restore().ok();
         });
         let w = Rc::downgrade(self);
-        if let Err(e) = op.run(gtk::PrintOperationAction::PrintDialog, Some(&self.window)) {
-            if let Some(w) = w.upgrade() {
+        if let Err(e) = op.run(gtk::PrintOperationAction::PrintDialog, Some(&self.window))
+            && let Some(w) = w.upgrade() {
                 w.toast(&format!("Drucken fehlgeschlagen: {e}"));
             }
-        }
     }
 
     // ---------- Aktionen ----------
@@ -1001,6 +1007,7 @@ impl Win {
             let kind = match v {
                 "underline" => Markup::Underline,
                 "strikeout" => Markup::StrikeOut,
+                "squiggly" => Markup::Squiggly,
                 _ => Markup::Highlight,
             };
             if let Some(d) = w.current() {

@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 
 use adw::prelude::*;
@@ -113,7 +113,6 @@ impl ToolColor {
 pub enum Fit {
     Width,
     Page,
-    Free,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -146,7 +145,9 @@ struct TextSel {
     b: usize,
 }
 
+#[derive(Default)]
 enum Drag {
+    #[default]
     None,
     /// Klick/Ziehen im Auswahlwerkzeug, Entscheidung fällt beim Loslassen
     Text { page: usize, start: Point, cur: Point, moved: bool },
@@ -182,11 +183,6 @@ struct State {
     pending_scroll: Option<(usize, f64)>,
 }
 
-impl Default for Drag {
-    fn default() -> Self {
-        Drag::None
-    }
-}
 
 pub struct Doc {
     pub root: adw::OverlaySplitView,
@@ -203,6 +199,7 @@ pub struct Doc {
     thumb_pics: RefCell<HashMap<usize, gtk::Picture>>,
     outline_box: gtk::ListBox,
     sidebar_stack: gtk::Stack,
+    sidebar_switcher: gtk::StackSwitcher,
     search_seq: Cell<u64>,
     /// Benachrichtigung an das Fenster (Titel, Seitenzahl, Undo …)
     pub on_change: RefCell<Option<Rc<dyn Fn()>>>,
@@ -301,6 +298,7 @@ impl Doc {
             thumb_pics: RefCell::new(HashMap::new()),
             outline_box,
             sidebar_stack,
+            sidebar_switcher: switcher.clone(),
             search_seq: Cell::new(0),
             on_change: RefCell::new(None),
             on_toast: RefCell::new(None),
@@ -649,9 +647,6 @@ impl Doc {
     }
 
     fn on_alloc(&self, w: i32, h: i32) {
-        if std::env::var_os("PDFED_TRACE").is_some() {
-            eprintln!("alloc {w}x{h}");
-        }
         let mut st = self.st.borrow_mut();
         let old_view = st.view;
         st.view = (w as f64, h as f64);
@@ -770,6 +765,7 @@ impl Doc {
             }
         }
         self.notify();
+        self.sync_thumbs(page);
     }
 
     pub fn page_step(&self, d: i32) {
@@ -875,6 +871,21 @@ impl Doc {
         }
         if changed {
             self.notify();
+            self.sync_thumbs(cur);
+        }
+    }
+
+    /// Miniaturleiste folgt der aktuellen Seite
+    fn sync_thumbs(&self, cur: usize) {
+        for (p, pic) in self.thumb_pics.borrow().iter() {
+            if *p == cur {
+                pic.add_css_class("current");
+            } else {
+                pic.remove_css_class("current");
+            }
+        }
+        if self.root.shows_sidebar() && self.thumb_sel.selection().size() <= 1 {
+            self.thumb_list.scroll_to(cur as u32, gtk::ListScrollFlags::NONE, None);
         }
     }
 
@@ -902,12 +913,9 @@ impl Doc {
     // ---------- Zeichnen ----------
 
     fn draw(&self, s: &gtk::Snapshot) {
-        if std::env::var_os("PDFED_TRACE").is_some() {
-            eprintln!("draw {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() / 250);
-        }
         self.request_visible();
         let st = self.st.borrow();
-        let Some(info) = &st.info else { return };
+        let Some(_info) = &st.info else { return };
         let Some((lo, hi)) = self.visible_range(&st) else { return };
         let dark = self.tools.dark_pages.get();
         let accent = rgba(0.21, 0.52, 0.89, 1.0);
@@ -967,30 +975,27 @@ impl Doc {
         }
 
         // Textauswahl
-        if let Some(sel) = st.sel {
-            if let Some(chars) = st.text.get(&sel.page) {
+        if let Some(sel) = st.sel
+            && let Some(chars) = st.text.get(&sel.page) {
                 for q in line_quads(chars, sel.a.min(sel.b), sel.a.max(sel.b)) {
                     let gr = self.rect_to_view(&st, sel.page, &quad_bbox(&q));
                     s.append_color(&rgba(0.21, 0.52, 0.89, 0.30), &gr);
                 }
             }
-        }
 
         // Ausgewählte Annotation
-        if let Some((p, idx)) = st.annot_sel {
-            if let Some(a) = st.meta.get(&p).and_then(|m| m.annots.iter().find(|a| a.idx == idx)) {
+        if let Some((p, idx)) = st.annot_sel
+            && let Some(a) = st.meta.get(&p).and_then(|m| m.annots.iter().find(|a| a.idx == idx)) {
                 let mut r = a.rect;
-                if let Drag::Move { page, idx: mi, start, cur } = &*self.drag.borrow() {
-                    if *page == p && *mi == idx {
+                if let Drag::Move { page, idx: mi, start, cur } = &*self.drag.borrow()
+                    && *page == p && *mi == idx {
                         let (dx, dy) = (cur.x - start.x, cur.y - start.y);
                         r = Rect { x0: r.x0 + dx, y0: r.y0 + dy, x1: r.x1 + dx, y1: r.y1 + dy };
                     }
-                }
                 let gr = self.rect_to_view(&st, p, &r).inset_r(-3.0, -3.0);
                 let rr = gsk::RoundedRect::from_rect(gr, 3.0);
                 s.append_border(&rr, &[1.5; 4], &[accent; 4]);
             }
-        }
 
         // Vorschau beim Zeichnen
         let c = self.tools.color.get();
@@ -1108,8 +1113,8 @@ impl Doc {
         });
         let w = Rc::downgrade(self);
         pan.connect_drag_update(move |_, dx, dy| {
-            if let Some(d) = w.upgrade() {
-                if let Drag::Pan { h, v } = *d.drag.borrow() {
+            if let Some(d) = w.upgrade()
+                && let Drag::Pan { h, v } = *d.drag.borrow() {
                     if let Some(a) = d.canvas.hadj() {
                         a.set_value(h - dx);
                     }
@@ -1117,7 +1122,6 @@ impl Doc {
                         a.set_value(v - dy);
                     }
                 }
-            }
         });
         let w = Rc::downgrade(self);
         pan.connect_drag_end(move |_, _, _| {
@@ -1161,12 +1165,11 @@ impl Doc {
             let st = d.st.borrow();
             let Some((page, pt)) = d.view_to_page(&st, x as f64, y as f64, None) else { return false };
             let Some(meta) = st.meta.get(&page) else { return false };
-            if let Some(a) = meta.annots.iter().rev().find(|a| in_rect(&a.rect, pt, 1.0)) {
-                if !a.contents.trim().is_empty() {
+            if let Some(a) = meta.annots.iter().rev().find(|a| in_rect(&a.rect, pt, 1.0))
+                && !a.contents.trim().is_empty() {
                     tip.set_text(Some(a.contents.trim()));
                     return true;
                 }
-            }
             if let Some(l) = meta.links.iter().find(|l| in_rect(&l.rect, pt, 0.0)) {
                 let txt = match l.page {
                     Some(p) => format!("Gehe zu Seite {}", p + 1),
@@ -1281,15 +1284,14 @@ impl Doc {
         let new_drag = match tool {
             Tool::Select => {
                 // ausgewählte Annotation verschieben?
-                if let Some((ap, idx)) = st.annot_sel {
-                    if ap == page
+                if let Some((ap, idx)) = st.annot_sel
+                    && ap == page
                         && st.meta.get(&page).and_then(|m| m.annots.iter().find(|a| a.idx == idx)).is_some_and(|a| in_rect(&a.rect, pt, 3.0))
                     {
                         drop(st);
                         *self.drag.borrow_mut() = Drag::Move { page, idx, start: pt, cur: pt };
                         return true;
                     }
-                }
                 Drag::Text { page, start: pt, cur: pt, moved: false }
             }
             Tool::Highlight | Tool::Underline | Tool::StrikeOut => Drag::Text { page, start: pt, cur: pt, moved: false },
@@ -1346,11 +1348,10 @@ impl Doc {
             }
             Drag::Ink { pts, .. } => {
                 // sehr dichte Punkte überspringen
-                if let Some(last) = pts.last() {
-                    if (last.x - pt.x).hypot(last.y - pt.y) < 0.6 / self.zoom() as f32 {
+                if let Some(last) = pts.last()
+                    && (last.x - pt.x).hypot(last.y - pt.y) < 0.6 / self.zoom() as f32 {
                         return;
                     }
-                }
                 pts.push(pt);
             }
             Drag::Box { b, .. } => *b = pt,
@@ -1507,8 +1508,8 @@ impl Doc {
             // Wort auswählen
             self.ensure_text(page);
             let mut st = self.st.borrow_mut();
-            if let Some(chars) = st.text.get(&page) {
-                if let Some(i) = nearest_char(chars, pt) {
+            if let Some(chars) = st.text.get(&page)
+                && let Some(i) = nearest_char(chars, pt) {
                     let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
                     let line = chars[i].line;
                     let mut a = i;
@@ -1521,7 +1522,6 @@ impl Doc {
                     }
                     st.sel = Some(TextSel { page, a, b });
                 }
-            }
             drop(st);
             self.canvas.queue_draw();
             self.notify();
@@ -1655,16 +1655,14 @@ impl Doc {
         drop(st);
         // nur scrollen, wenn der Treffer nicht sichtbar ist
         let (hv, vv) = self.scroll();
-        if let Some(a) = self.canvas.vadj() {
-            if y < vv + 20.0 || y > vv + view.1 - 40.0 {
+        if let Some(a) = self.canvas.vadj()
+            && (y < vv + 20.0 || y > vv + view.1 - 40.0) {
                 a.set_value(y - view.1 / 3.0);
             }
-        }
-        if let Some(a) = self.canvas.hadj() {
-            if x < hv || x > hv + view.0 - 40.0 {
+        if let Some(a) = self.canvas.hadj()
+            && (x < hv || x > hv + view.0 - 40.0) {
                 a.set_value(x - view.0 / 3.0);
             }
-        }
         self.canvas.queue_draw();
         if let Some(f) = self.on_search.borrow().clone() {
             f();
@@ -1832,6 +1830,7 @@ impl Doc {
             m2.append(Some("Markieren"), Some("win.markup::highlight"));
             m2.append(Some("Unterstreichen"), Some("win.markup::underline"));
             m2.append(Some("Durchstreichen"), Some("win.markup::strikeout"));
+            m2.append(Some("Wellenlinie"), Some("win.markup::squiggly"));
             menu.append_section(None, &m2);
         } else {
             menu.append(Some("Seite nach links drehen"), Some("win.rotate-left"));
@@ -1898,6 +1897,11 @@ impl Doc {
             let stale = st.thumb_stale.contains(&pos);
             drop(st);
             pic.set_paintable(tex.as_ref());
+            if pos == d.current_page() {
+                pic.add_css_class("current");
+            } else {
+                pic.remove_css_class("current");
+            }
             d.thumb_pics.borrow_mut().insert(pos, pic);
             if tex.is_none() || stale {
                 d.request_thumb(pos);
@@ -2009,11 +2013,10 @@ impl Doc {
     fn setup_outline(self: &Rc<Self>) {
         let w = Rc::downgrade(self);
         self.outline_box.connect_row_activated(move |_, row| {
-            if let Some(d) = w.upgrade() {
-                if let Ok(p) = row.widget_name().parse::<usize>() {
+            if let Some(d) = w.upgrade()
+                && let Ok(p) = row.widget_name().parse::<usize>() {
                     d.goto_page(p, None);
                 }
-            }
         });
     }
 
@@ -2047,6 +2050,8 @@ impl Doc {
         let has = !outline.is_empty();
         if let Some(page) = self.sidebar_stack.child_by_name("outline") {
             self.sidebar_stack.page(&page).set_visible(has);
+            // Umschalter nur zeigen, wenn es etwas umzuschalten gibt
+            self.sidebar_switcher.set_visible(has);
         }
     }
 }

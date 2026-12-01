@@ -1,3 +1,5 @@
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+
 mod canvas;
 mod doc;
 mod engine;
@@ -15,6 +17,7 @@ pagecanvas { background-color: alpha(@window_fg_color, 0.07); }
 .pdf-osd { border-radius: 999px; padding: 4px 10px; }
 .pdf-osd entry { min-height: 26px; }
 .thumb { background: white; box-shadow: 0 1px 3px alpha(black, .3); }
+.thumb.current { outline: 3px solid @accent_color; outline-offset: 2px; }
 .swatch { min-width: 22px; min-height: 22px; padding: 4px; }
 ";
 
@@ -141,6 +144,7 @@ fn debug_hook(w: &Rc<window::Win>) {
             }
             r.unrealize();
         }
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status") && let Some(l) = s.lines().find(|l| l.starts_with("VmRSS")) { eprintln!("{l}"); }
         win.application().unwrap().quit();
         glib::ControlFlow::Break
     });

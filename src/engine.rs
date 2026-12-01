@@ -127,7 +127,6 @@ pub struct AnnotInfo {
     pub kind: PdfAnnotationType,
     pub rect: Rect,
     pub contents: String,
-    pub color: Option<Rgb>,
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +230,9 @@ struct Engine {
     renders: VecDeque<RenderJob>,
     retain: (usize, usize),
     search: Option<(String, u64, usize)>,
+    /// Passwort des geöffneten Dokuments: beim Speichern wird wieder
+    /// verschlüsselt, damit Strg+S den Schutz nicht still entfernt
+    password: Option<String>,
 }
 
 type R<T> = Result<T, mupdf::Error>;
@@ -251,6 +253,7 @@ impl Engine {
             renders: VecDeque::new(),
             retain: (0, usize::MAX),
             search: None,
+            password: None,
         }
     }
 
@@ -302,7 +305,7 @@ impl Engine {
                 self.renders.retain(|j| j.thumb || (j.page >= lo && j.page <= hi));
             }
             Cmd::PageMeta { page } => {
-                if let Some(meta) = self.page_meta(page).ok() {
+                if let Ok(meta) = self.page_meta(page) {
                     self.send(Event::PageMeta { page, version: self.version, meta });
                 }
             }
@@ -324,6 +327,9 @@ impl Engine {
             Cmd::Redo => self.undo_redo(false),
             Cmd::Save { path, opts } => match self.save(&path, &opts) {
                 Ok(()) => {
+                    if opts.password.is_some() {
+                        self.password = opts.password.clone();
+                    }
                     self.edits_since_save = Some(0);
                     self.send(Event::Saved { path });
                     self.changed(Some(vec![]));
@@ -354,6 +360,7 @@ impl Engine {
                     if !doc.authenticate(&pw).unwrap_or(false) {
                         return self.send(Event::NeedPassword { retry: true });
                     }
+                    self.password = Some(pw);
                 }
             }
         }
@@ -432,7 +439,6 @@ impl Engine {
                 kind,
                 rect: a.bounds()?,
                 contents: a.contents().ok().flatten().unwrap_or("").to_string(),
-                color: a.color().ok().flatten().and_then(from_annot_color),
             });
         }
         for w in p.widgets() {
@@ -518,13 +524,11 @@ impl Engine {
             self.send(Event::SearchDone { id });
             return;
         }
-        if let Ok(p) = self.doc().and_then(|d| d.load_page(page as i32)) {
-            if let Ok(hits) = p.search(&query, 500) {
-                if !hits.is_empty() {
+        if let Ok(p) = self.doc().and_then(|d| d.load_page(page as i32))
+            && let Ok(hits) = p.search(&query, 500)
+                && !hits.is_empty() {
                     self.send(Event::SearchHits { id, page, quads: hits.to_vec() });
                 }
-            }
-        }
         self.search = Some((query, id, page + 1));
     }
 
@@ -814,7 +818,7 @@ impl Engine {
         let doc = self.doc()?;
         let mut wo = PdfWriteOptions::default();
         wo.set_compress(true).set_compress_fonts(true).set_compress_images(true).set_garbage_level(1);
-        if let Some(pw) = &opts.password {
+        if let Some(pw) = opts.password.as_ref().or(self.password.as_ref()) {
             wo.set_encryption(Encryption::Aes256).set_user_password(pw).set_owner_password(pw);
         }
         // In eine temporäre Datei schreiben und atomar umbenennen:
@@ -844,19 +848,6 @@ impl Engine {
         wo.set_compress(true).set_garbage_level(3);
         out.save_with_options(path.to_string_lossy().as_ref(), wo)
     }
-}
-
-fn from_annot_color(c: mupdf::color::AnnotationColor) -> Option<Rgb> {
-    use mupdf::color::AnnotationColor as C;
-    Some(match c {
-        C::Gray(g) => Rgb(g, g, g),
-        C::Rgb { red, green, blue } => Rgb(red, green, blue),
-        C::Cmyk { cyan, magenta, yellow, key } => Rgb(
-            (1.0 - cyan) * (1.0 - key),
-            (1.0 - magenta) * (1.0 - key),
-            (1.0 - yellow) * (1.0 - key),
-        ),
-    })
 }
 
 fn conv_outline(o: &mupdf::Outline) -> OutlineItem {
@@ -1188,7 +1179,59 @@ mod tests {
         assert!(matches!(erx.recv_blocking().unwrap(), Event::NeedPassword { retry: false }));
         tx.send(Cmd::Open { path: out.clone(), password: Some("falsch".into()) }).unwrap();
         assert!(matches!(erx.recv_blocking().unwrap(), Event::NeedPassword { retry: true }));
-        tx.send(Cmd::Open { path: out, password: Some("geheim".into()) }).unwrap();
+        tx.send(Cmd::Open { path: out.clone(), password: Some("geheim".into()) }).unwrap();
         assert!(matches!(erx.recv_blocking().unwrap(), Event::Opened(_)));
+        // Bearbeiten + normales Speichern behält den Schutz
+        tx.send(Cmd::Edit(Edit::RotatePages { pages: vec![0], delta: 90 })).unwrap();
+        tx.send(Cmd::Save { path: out.clone(), opts: SaveOpts::default() }).unwrap();
+        loop {
+            if let Event::Saved { .. } = erx.recv_blocking().unwrap() {
+                break;
+            }
+        }
+        let (etx2, erx2) = async_channel::unbounded();
+        let tx2 = spawn(etx2);
+        tx2.send(Cmd::Open { path: out, password: None }).unwrap();
+        assert!(matches!(erx2.recv_blocking().unwrap(), Event::NeedPassword { .. }), "Schutz verloren");
+    }
+
+    #[test]
+    fn bild_einfuegen() {
+        let p = tmp("img.pdf");
+        let png = p.with_file_name("sig.png");
+        let mut pix = mupdf::Pixmap::new_with_w_h(&Colorspace::device_rgb(), 40, 20, false).unwrap();
+        pix.clear_with(0x80).unwrap();
+        pix.save_as(png.to_str().unwrap(), mupdf::ImageFormat::PNG).unwrap();
+        let (t, _) = T::open(p.to_str().unwrap());
+        let info = t.edit(Edit::AddImage { page: 0, rect: Rect { x0: 100., y0: 100., x1: 250., y1: 160. }, path: png });
+        assert!(info.dirty);
+        t.save(&p, SaveOpts::default());
+        let doc = PdfDocument::open(p.to_str().unwrap()).unwrap();
+        assert!(!doc.load_pdf_page(0).unwrap().images().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Erzeugt ein großes Test-PDF: PDFED_BIG=/pfad.pdf cargo test big -- --ignored
+    #[test]
+    #[ignore]
+    fn big() {
+        let out = std::env::var("PDFED_BIG").expect("PDFED_BIG");
+        let src = PdfDocument::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sample.pdf")).unwrap();
+        let mut doc = PdfDocument::new();
+        for _ in 0..143 {
+            doc.insert_pdf(&src, InsertPdfOptions::default()).unwrap();
+        }
+        doc.save(&out).unwrap();
+        let t = std::time::Instant::now();
+        let (etx, erx) = async_channel::unbounded();
+        let tx = spawn(etx);
+        tx.send(Cmd::Open { path: out.into(), password: None }).unwrap();
+        if let Event::Opened(i) = erx.recv_blocking().unwrap() {
+            eprintln!("{} Seiten geöffnet in {:?}", i.pages.len(), t.elapsed());
+        }
     }
 }
