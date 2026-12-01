@@ -1,0 +1,921 @@
+//! Der Engine-Thread besitzt das MuPDF-Dokument.
+//!
+//! MuPDF-Objekte sind nicht `Send`, deshalb lebt das Dokument exklusiv in
+//! einem eigenen Thread. Die Oberfläche schickt `Cmd`s und bekommt `Event`s
+//! zurück. Render-Aufträge werden gesammelt, doppelte verworfen und die
+//! zuletzt angeforderten zuerst bearbeitet, damit beim schnellen Scrollen
+//! immer die gerade sichtbare Seite Vorrang hat.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+use mupdf::pdf::{
+    InsertPdfOptions, InsertPosition, PageSelection, PdfAnnotation, PdfAnnotationType,
+    PdfDocument, PdfPage, PdfWriteOptions,
+};
+use mupdf::pdf::document::Encryption;
+use mupdf::{Colorspace, Matrix, TextPageFlags};
+
+pub use mupdf::{Point, Quad, Rect};
+
+pub use mupdf::pdf::LineEndingStyle;
+pub use mupdf::pdf::WidgetType;
+
+const MAX_UNDO: usize = 30;
+
+/// RGB-Farbe, Komponenten 0..1
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgb(pub f32, pub f32, pub f32);
+
+impl Rgb {
+    fn annot(self) -> mupdf::color::AnnotationColor {
+        mupdf::color::AnnotationColor::Rgb { red: self.0, green: self.1, blue: self.2 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Markup {
+    Highlight,
+    Underline,
+    StrikeOut,
+    Squiggly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Rect,
+    Ellipse,
+    Line,
+    Arrow,
+}
+
+#[derive(Debug, Clone)]
+pub enum Edit {
+    AddMarkup { page: usize, kind: Markup, quads: Vec<Quad>, color: Rgb },
+    AddInk { page: usize, strokes: Vec<Vec<Point>>, color: Rgb, width: f32, opacity: f32 },
+    AddShape { page: usize, kind: Shape, a: Point, b: Point, color: Rgb, fill: Option<Rgb>, width: f32 },
+    AddFreeText { page: usize, rect: Rect, text: String, size: f32, color: Rgb },
+    AddNote { page: usize, at: Point, text: String, color: Rgb },
+    AddRedact { page: usize, rect: Rect },
+    ApplyRedactions,
+    AddImage { page: usize, rect: Rect, path: PathBuf },
+    DeleteAnnot { page: usize, idx: usize },
+    MoveAnnot { page: usize, idx: usize, dx: f32, dy: f32 },
+    SetAnnotContents { page: usize, idx: usize, text: String },
+    SetAnnotColor { page: usize, idx: usize, color: Rgb },
+    SetField { page: usize, xref: i32, value: String },
+    ToggleCheckbox { page: usize, xref: i32 },
+    RotatePages { pages: Vec<usize>, delta: i32 },
+    DeletePages { pages: Vec<usize> },
+    InsertBlank { at: usize, w: f32, h: f32 },
+    DuplicatePage { page: usize },
+    MovePage { from: usize, to: usize },
+    InsertPdf { at: usize, path: PathBuf },
+    SetMetadata { title: String, author: String, subject: String, keywords: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SaveOpts {
+    pub password: Option<String>,
+}
+
+pub enum Cmd {
+    Open { path: PathBuf, password: Option<String> },
+    Render { page: usize, scale: f32, version: u64, thumb: bool },
+    /// Haupt-Renderaufträge außerhalb [lo, hi] verwerfen
+    Retain { lo: usize, hi: usize },
+    PageMeta { page: usize },
+    PageText { page: usize },
+    Search { query: String, id: u64 },
+    Edit(Edit),
+    Undo,
+    Redo,
+    Save { path: PathBuf, opts: SaveOpts },
+    Export { pages: Vec<usize>, path: PathBuf },
+    /// Synchroner Render für den Druck
+    RenderSync { page: usize, scale: f32, reply: Sender<Option<Bitmap>> },
+}
+
+#[derive(Debug, Clone)]
+pub struct Bitmap {
+    pub w: i32,
+    pub h: i32,
+    pub stride: usize,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PageSize {
+    pub x0: f32,
+    pub y0: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutlineItem {
+    pub title: String,
+    pub page: Option<usize>,
+    pub children: Vec<OutlineItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnnotInfo {
+    pub idx: usize,
+    pub kind: PdfAnnotationType,
+    pub rect: Rect,
+    pub contents: String,
+    pub color: Option<Rgb>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WidgetInfo {
+    pub xref: i32,
+    pub kind: WidgetType,
+    pub rect: Rect,
+    pub value: String,
+    pub name: String,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkInfo {
+    pub rect: Rect,
+    pub uri: String,
+    pub page: Option<usize>,
+    pub y: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PageMeta {
+    pub annots: Vec<AnnotInfo>,
+    pub widgets: Vec<WidgetInfo>,
+    pub links: Vec<LinkInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextChar {
+    pub c: char,
+    pub quad: Quad,
+    /// Zeilen-Index (für Zeilenumbrüche beim Kopieren)
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Metadata {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: String,
+    pub creator: String,
+    pub producer: String,
+    pub format: String,
+    pub encryption: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocInfo {
+    pub version: u64,
+    pub pages: Vec<PageSize>,
+    pub outline: Vec<OutlineItem>,
+    pub meta: Metadata,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub dirty: bool,
+}
+
+pub enum Event {
+    NeedPassword { retry: bool },
+    OpenFailed(String),
+    Opened(DocInfo),
+    /// Dokument verändert. `pages = None` heißt: Struktur geändert, alles neu.
+    Changed { info: DocInfo, pages: Option<Vec<usize>> },
+    Rendered { page: usize, scale: f32, version: u64, thumb: bool, bmp: Bitmap },
+    PageMeta { page: usize, version: u64, meta: PageMeta },
+    PageText { page: usize, version: u64, chars: Vec<TextChar> },
+    SearchHits { id: u64, page: usize, quads: Vec<Quad> },
+    SearchDone { id: u64 },
+    Saved { path: PathBuf },
+    Exported { path: PathBuf },
+    Error(String),
+}
+
+pub fn spawn(events: async_channel::Sender<Event>) -> Sender<Cmd> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("pdf-engine".into())
+        .spawn(move || Engine::new(events).run(rx))
+        .expect("Engine-Thread");
+    tx
+}
+
+struct RenderJob {
+    page: usize,
+    scale: f32,
+    version: u64,
+    thumb: bool,
+}
+
+struct Engine {
+    ev: async_channel::Sender<Event>,
+    doc: Option<PdfDocument>,
+    version: u64,
+    undo: Vec<Vec<u8>>,
+    redo: Vec<Vec<u8>>,
+    /// Anzahl Änderungen seit dem letzten Speichern (None = Stand unerreichbar)
+    edits_since_save: Option<i64>,
+    renders: VecDeque<RenderJob>,
+    retain: (usize, usize),
+    search: Option<(String, u64, usize)>,
+}
+
+type R<T> = Result<T, mupdf::Error>;
+
+fn err<E: std::fmt::Display>(e: E) -> mupdf::Error {
+    mupdf::Error::InvalidArgument(e.to_string())
+}
+
+impl Engine {
+    fn new(ev: async_channel::Sender<Event>) -> Self {
+        Engine {
+            ev,
+            doc: None,
+            version: 1,
+            undo: vec![],
+            redo: vec![],
+            edits_since_save: Some(0),
+            renders: VecDeque::new(),
+            retain: (0, usize::MAX),
+            search: None,
+        }
+    }
+
+    fn send(&self, e: Event) {
+        let _ = self.ev.send_blocking(e);
+    }
+
+    fn run(mut self, rx: Receiver<Cmd>) {
+        loop {
+            // Blockierend warten, wenn nichts zu tun ist
+            let idle = self.renders.is_empty() && self.search.is_none();
+            let first = if idle {
+                match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
+                }
+            } else {
+                match rx.recv_timeout(Duration::ZERO) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            };
+            if let Some(c) = first {
+                self.handle(c);
+                // alles, was schon wartet, sofort einsammeln
+                while let Ok(c) = rx.try_recv() {
+                    self.handle(c);
+                }
+            }
+            // Eine Einheit Hintergrundarbeit, dann wieder auf Befehle schauen
+            if let Some(job) = self.renders.pop_back() {
+                self.render(job);
+            } else if self.search.is_some() {
+                self.search_step();
+            }
+        }
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Open { path, password } => self.open(&path, password),
+            Cmd::Render { page, scale, version, thumb } => {
+                self.renders.retain(|j| !(j.page == page && j.thumb == thumb));
+                self.renders.push_back(RenderJob { page, scale, version, thumb });
+            }
+            Cmd::Retain { lo, hi } => {
+                self.retain = (lo, hi);
+                self.renders.retain(|j| j.thumb || (j.page >= lo && j.page <= hi));
+            }
+            Cmd::PageMeta { page } => {
+                if let Some(meta) = self.page_meta(page).ok() {
+                    self.send(Event::PageMeta { page, version: self.version, meta });
+                }
+            }
+            Cmd::PageText { page } => {
+                if let Ok(chars) = self.page_text(page) {
+                    self.send(Event::PageText { page, version: self.version, chars });
+                }
+            }
+            Cmd::Search { query, id } => {
+                if query.is_empty() {
+                    self.search = None;
+                    self.send(Event::SearchDone { id });
+                } else {
+                    self.search = Some((query, id, 0));
+                }
+            }
+            Cmd::Edit(e) => self.edit(e),
+            Cmd::Undo => self.undo_redo(true),
+            Cmd::Redo => self.undo_redo(false),
+            Cmd::Save { path, opts } => match self.save(&path, &opts) {
+                Ok(()) => {
+                    self.edits_since_save = Some(0);
+                    self.send(Event::Saved { path });
+                    self.changed(Some(vec![]));
+                }
+                Err(e) => self.send(Event::Error(format!("Speichern fehlgeschlagen: {e}"))),
+            },
+            Cmd::Export { pages, path } => match self.export(&pages, &path) {
+                Ok(()) => self.send(Event::Exported { path }),
+                Err(e) => self.send(Event::Error(format!("Export fehlgeschlagen: {e}"))),
+            },
+            Cmd::RenderSync { page, scale, reply } => {
+                let _ = reply.send(self.render_bitmap(page, scale, false).ok());
+            }
+        }
+    }
+
+    // ---------- Öffnen / Infos ----------
+
+    fn open(&mut self, path: &Path, password: Option<String>) {
+        let mut doc = match PdfDocument::open(path.to_string_lossy().as_ref()) {
+            Ok(d) => d,
+            Err(e) => return self.send(Event::OpenFailed(e.to_string())),
+        };
+        if doc.needs_password().unwrap_or(false) {
+            match password {
+                None => return self.send(Event::NeedPassword { retry: false }),
+                Some(pw) => {
+                    if !doc.authenticate(&pw).unwrap_or(false) {
+                        return self.send(Event::NeedPassword { retry: true });
+                    }
+                }
+            }
+        }
+        self.doc = Some(doc);
+        match self.info() {
+            Ok(info) => self.send(Event::Opened(info)),
+            Err(e) => self.send(Event::OpenFailed(e.to_string())),
+        }
+    }
+
+    fn doc(&self) -> R<&PdfDocument> {
+        self.doc.as_ref().ok_or_else(|| err("kein Dokument"))
+    }
+    fn doc_mut(&mut self) -> R<&mut PdfDocument> {
+        self.doc.as_mut().ok_or_else(|| err("kein Dokument"))
+    }
+
+    fn info(&self) -> R<DocInfo> {
+        let doc = self.doc()?;
+        let n = doc.page_count()?;
+        let mut pages = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let b = doc.load_page(i)?.bounds()?;
+            pages.push(PageSize { x0: b.x0, y0: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 });
+        }
+        let outline = doc
+            .outlines()
+            .map(|o| o.iter().map(conv_outline).collect())
+            .unwrap_or_default();
+        use mupdf::document::MetadataName as M;
+        let md = |m| doc.metadata(m).unwrap_or_default();
+        let meta = Metadata {
+            title: md(M::Title),
+            author: md(M::Author),
+            subject: md(M::Subject),
+            keywords: md(M::Keywords),
+            creator: md(M::Creator),
+            producer: md(M::Producer),
+            format: md(M::Format),
+            encryption: md(M::Encryption),
+        };
+        Ok(DocInfo {
+            version: self.version,
+            pages,
+            outline,
+            meta,
+            can_undo: !self.undo.is_empty(),
+            can_redo: !self.redo.is_empty(),
+            dirty: self.edits_since_save != Some(0),
+        })
+    }
+
+    fn changed(&mut self, pages: Option<Vec<usize>>) {
+        if pages.as_ref().is_none_or(|p| !p.is_empty()) {
+            self.version += 1;
+        }
+        // Veraltete Aufträge wegwerfen; die Oberfläche fordert neu an
+        self.renders.clear();
+        match self.info() {
+            Ok(info) => self.send(Event::Changed { info, pages }),
+            Err(e) => self.send(Event::Error(e.to_string())),
+        }
+    }
+
+    fn page_meta(&self, page: usize) -> R<PageMeta> {
+        let doc = self.doc()?;
+        let p = doc.load_pdf_page(page as i32)?;
+        let mut meta = PageMeta::default();
+        for (idx, a) in p.annotations().enumerate() {
+            let kind = a.r#type()?;
+            if matches!(kind, PdfAnnotationType::Popup | PdfAnnotationType::Link) {
+                continue;
+            }
+            meta.annots.push(AnnotInfo {
+                idx,
+                kind,
+                rect: a.bounds()?,
+                contents: a.contents().ok().flatten().unwrap_or("").to_string(),
+                color: a.color().ok().flatten().and_then(from_annot_color),
+            });
+        }
+        for w in p.widgets() {
+            meta.widgets.push(WidgetInfo {
+                xref: w.xref()?,
+                kind: w.r#type()?,
+                rect: w.annotation().bounds()?,
+                value: w.value().ok().flatten().unwrap_or_default(),
+                name: w.label().ok().flatten().or(w.name().ok().flatten()).unwrap_or_default(),
+                readonly: w.is_readonly().unwrap_or(false),
+            });
+        }
+        if let Ok(links) = p.links() {
+            for l in links {
+                let (page, y) = match &l.dest {
+                    Some(d) => (Some(d.loc.page_number as usize), dest_y(&d.kind)),
+                    None => (None, None),
+                };
+                meta.links.push(LinkInfo { rect: l.bounds, uri: l.uri.clone(), page, y });
+            }
+        }
+        Ok(meta)
+    }
+
+    fn page_text(&self, page: usize) -> R<Vec<TextChar>> {
+        let p = self.doc()?.load_page(page as i32)?;
+        let tp = p.to_text_page(TextPageFlags::empty())?;
+        let mut out = vec![];
+        let mut line_no = 0u32;
+        for block in tp.blocks() {
+            for line in block.lines() {
+                for ch in line.chars() {
+                    if let Some(c) = ch.char() {
+                        out.push(TextChar { c, quad: ch.quad(), line: line_no });
+                    }
+                }
+                line_no += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    // ---------- Rendern ----------
+
+    fn render_bitmap(&self, page: usize, scale: f32, _thumb: bool) -> R<Bitmap> {
+        let p = self.doc()?.load_page(page as i32)?;
+        let b = p.bounds()?;
+        let mut m = Matrix::new_scale(scale, scale);
+        m.pre_translate(-b.x0, -b.y0);
+        let pix = p.to_pixmap(&m, &Colorspace::device_rgb(), false, true)?;
+        Ok(Bitmap {
+            w: pix.width() as i32,
+            h: pix.height() as i32,
+            stride: pix.stride() as usize,
+            data: pix.samples().to_vec(),
+        })
+    }
+
+    fn render(&mut self, job: RenderJob) {
+        if job.version != self.version {
+            return;
+        }
+        if !job.thumb && (job.page < self.retain.0 || job.page > self.retain.1) {
+            return;
+        }
+        match self.render_bitmap(job.page, job.scale, job.thumb) {
+            Ok(bmp) => self.send(Event::Rendered {
+                page: job.page,
+                scale: job.scale,
+                version: job.version,
+                thumb: job.thumb,
+                bmp,
+            }),
+            Err(e) => eprintln!("Render Seite {}: {e}", job.page),
+        }
+    }
+
+    fn search_step(&mut self) {
+        let Some((query, id, page)) = self.search.take() else { return };
+        let n = self.doc.as_ref().and_then(|d| d.page_count().ok()).unwrap_or(0) as usize;
+        if page >= n {
+            self.send(Event::SearchDone { id });
+            return;
+        }
+        if let Ok(p) = self.doc().and_then(|d| d.load_page(page as i32)) {
+            if let Ok(hits) = p.search(&query, 500) {
+                if !hits.is_empty() {
+                    self.send(Event::SearchHits { id, page, quads: hits.to_vec() });
+                }
+            }
+        }
+        self.search = Some((query, id, page + 1));
+    }
+
+    // ---------- Bearbeiten ----------
+
+    fn snapshot(&self) -> R<Vec<u8>> {
+        let mut buf = vec![];
+        self.doc()?.write_to(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn edit(&mut self, e: Edit) {
+        let snap = match self.snapshot() {
+            Ok(s) => s,
+            Err(e) => return self.send(Event::Error(e.to_string())),
+        };
+        match self.apply(e) {
+            Ok(pages) => {
+                self.undo.push(snap);
+                if self.undo.len() > MAX_UNDO {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+                self.edits_since_save = self.edits_since_save.map(|n| n + 1);
+                // Wenn der gespeicherte Stand im Redo-Stapel lag, ist er nun weg
+                if matches!(self.edits_since_save, Some(n) if n <= 0) {
+                    self.edits_since_save = None;
+                }
+                self.changed(pages);
+            }
+            Err(err) => {
+                // Halb ausgeführte Änderung zurückrollen
+                if let Ok(d) = PdfDocument::from_bytes(&snap) {
+                    self.doc = Some(d);
+                }
+                self.send(Event::Error(err.to_string()));
+                self.changed(None);
+            }
+        }
+    }
+
+    fn undo_redo(&mut self, undo: bool) {
+        let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some(snap) = from.pop() else { return };
+        let _ = to; // borrowck
+        let cur = match self.snapshot() {
+            Ok(s) => s,
+            Err(e) => return self.send(Event::Error(e.to_string())),
+        };
+        match PdfDocument::from_bytes(&snap) {
+            Ok(d) => {
+                self.doc = Some(d);
+                if undo {
+                    self.redo.push(cur);
+                    self.edits_since_save = self.edits_since_save.map(|n| n - 1);
+                } else {
+                    self.undo.push(cur);
+                    self.edits_since_save = self.edits_since_save.map(|n| n + 1);
+                }
+                self.changed(None);
+            }
+            Err(e) => self.send(Event::Error(e.to_string())),
+        }
+    }
+
+    fn annot_at(page: &PdfPage, idx: usize) -> R<PdfAnnotation> {
+        page.annotations().nth(idx).ok_or_else(|| err("Annotation nicht gefunden"))
+    }
+
+    /// Führt eine Änderung aus; liefert die betroffenen Seiten (None = alle)
+    fn apply(&mut self, e: Edit) -> R<Option<Vec<usize>>> {
+        let doc = self.doc_mut()?;
+        Ok(match e {
+            Edit::AddMarkup { page, kind, quads, color } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                let mut a = match kind {
+                    Markup::Highlight => p.add_highlight_annotation(quads)?,
+                    Markup::Underline => p.add_underline_annotation(quads)?,
+                    Markup::StrikeOut => p.add_strikeout_annotation(quads)?,
+                    Markup::Squiggly => p.add_squiggly_annotation(quads)?,
+                };
+                a.set_color(color.annot())?;
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::AddInk { page, strokes, color, width, opacity } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                let mut a = p.add_ink_annotation(strokes)?;
+                a.set_color(color.annot())?;
+                a.set_border_width(width)?;
+                a.set_opacity(opacity)?;
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::AddShape { page, kind, a, b, color, fill, width } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                let rect = Rect {
+                    x0: a.x.min(b.x),
+                    y0: a.y.min(b.y),
+                    x1: a.x.max(b.x),
+                    y1: a.y.max(b.y),
+                };
+                let mut an = match kind {
+                    Shape::Rect => p.add_rect_annotation(rect)?,
+                    Shape::Ellipse => p.add_circle_annotation(rect)?,
+                    Shape::Line | Shape::Arrow => p.add_line_annotation(a, b)?,
+                };
+                if kind == Shape::Arrow {
+                    an.set_line_ending_styles(LineEndingStyle::None, LineEndingStyle::OpenArrow)?;
+                }
+                an.set_color(color.annot())?;
+                if let Some(f) = fill {
+                    an.set_interior_color(f.annot())?;
+                }
+                an.set_border_width(width)?;
+                an.update()?;
+                Some(vec![page])
+            }
+            Edit::AddFreeText { page, rect, text, size, color } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                let mut a = p.add_free_text_annotation(rect, &text)?;
+                a.set_default_appearance("Helv", size, Some(color.annot()))?;
+                a.set_border_width(0.0)?;
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::AddNote { page, at, text, color } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                let rect = Rect { x0: at.x, y0: at.y, x1: at.x + 20.0, y1: at.y + 20.0 };
+                let mut a = p.add_text_annotation(rect, &text)?;
+                a.set_color(color.annot())?;
+                a.set_icon_name("Comment")?;
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::AddRedact { page, rect } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                let mut a = p.add_redact_annotation(rect)?;
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::ApplyRedactions => {
+                let n = doc.page_count()?;
+                let mut touched = vec![];
+                for i in 0..n {
+                    let mut p = doc.load_pdf_page(i)?;
+                    let has = p
+                        .annotations()
+                        .any(|a| matches!(a.r#type(), Ok(PdfAnnotationType::Redact)));
+                    if has {
+                        p.apply_redactions()?;
+                        touched.push(i as usize);
+                    }
+                }
+                Some(touched)
+            }
+            Edit::AddImage { page, rect, path } => {
+                let data = std::fs::read(&path).map_err(err)?;
+                let hint = path.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase());
+                let mut p = doc.load_pdf_page(page as i32)?;
+                p.insert_image(
+                    doc,
+                    rect,
+                    mupdf::pdf::page::PageImageSource::Bytes { data: &data, format_hint: hint.as_deref() },
+                    Default::default(),
+                )?;
+                Some(vec![page])
+            }
+            Edit::DeleteAnnot { page, idx } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                let a = Self::annot_at(&p, idx)?;
+                p.delete_annotation(a)?;
+                Some(vec![page])
+            }
+            Edit::MoveAnnot { page, idx, dx, dy } => {
+                let p = doc.load_pdf_page(page as i32)?;
+                let mut a = Self::annot_at(&p, idx)?;
+                move_annot(&mut a, dx, dy)?;
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::SetAnnotContents { page, idx, text } => {
+                let p = doc.load_pdf_page(page as i32)?;
+                let mut a = Self::annot_at(&p, idx)?;
+                a.set_contents(&text)?;
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::SetAnnotColor { page, idx, color } => {
+                let p = doc.load_pdf_page(page as i32)?;
+                let mut a = Self::annot_at(&p, idx)?;
+                if a.r#type()? == PdfAnnotationType::FreeText {
+                    let size = a.default_appearance().ok().flatten().map(|d| d.size).unwrap_or(12.0);
+                    a.set_default_appearance("Helv", size, Some(color.annot()))?;
+                } else {
+                    a.set_color(color.annot())?;
+                }
+                a.update()?;
+                Some(vec![page])
+            }
+            Edit::SetField { page, xref, value } => {
+                let p = doc.load_pdf_page(page as i32)?;
+                let mut w = p.load_widget(xref)?.ok_or_else(|| err("Feld nicht gefunden"))?;
+                w.set_value(doc, &value, false)?;
+                w.update()?;
+                drop(p);
+                let _ = doc.calculate_form();
+                // Formularfelder können über mehrere Seiten verknüpft sein
+                None
+            }
+            Edit::ToggleCheckbox { page, xref } => {
+                let p = doc.load_pdf_page(page as i32)?;
+                let mut w = p.load_widget(xref)?.ok_or_else(|| err("Feld nicht gefunden"))?;
+                let on = checkbox_on_state(w.annotation()).unwrap_or_else(|| "Yes".into());
+                let cur = w.value()?.unwrap_or_default();
+                let new = if cur == on { "Off".to_string() } else { on };
+                w.set_value(doc, &new, false)?;
+                w.update()?;
+                None
+            }
+            Edit::RotatePages { pages, delta } => {
+                for i in pages {
+                    let mut p = doc.load_pdf_page(i as i32)?;
+                    let r = (p.rotation()? + delta).rem_euclid(360);
+                    p.set_rotation(r)?;
+                }
+                None
+            }
+            Edit::DeletePages { mut pages } => {
+                pages.sort_unstable();
+                pages.dedup();
+                if pages.len() >= doc.page_count()? as usize {
+                    return Err(err("Mindestens eine Seite muss übrig bleiben"));
+                }
+                doc.delete_pages(PageSelection::Pages(pages))?;
+                None
+            }
+            Edit::InsertBlank { at, w, h } => {
+                doc.new_page_at(at as i32, mupdf::Size { width: w, height: h })?;
+                None
+            }
+            Edit::DuplicatePage { page } => {
+                doc.duplicate_page(page)?;
+                None
+            }
+            Edit::MovePage { from, to } => {
+                doc.move_page(from, to)?;
+                None
+            }
+            Edit::InsertPdf { at, path } => {
+                let src = PdfDocument::open(path.to_string_lossy().as_ref())?;
+                if src.needs_password()? {
+                    return Err(err("Die einzufügende Datei ist passwortgeschützt"));
+                }
+                let n = doc.page_count()? as usize;
+                let target = if at >= n { InsertPosition::Append } else { InsertPosition::Before(at) };
+                doc.insert_pdf(&src, InsertPdfOptions { target, ..Default::default() })?;
+                None
+            }
+            Edit::SetMetadata { title, author, subject, keywords } => {
+                let trailer = doc.trailer()?;
+                let mut info = match trailer.get_dict("Info")? {
+                    Some(i) => i,
+                    None => {
+                        let d = doc.new_dict()?;
+                        let i = doc.add_object(&d)?;
+                        let mut t = trailer;
+                        t.dict_put("Info", i.try_clone()?)?;
+                        i
+                    }
+                };
+                for (k, v) in [("Title", title), ("Author", author), ("Subject", subject), ("Keywords", keywords)] {
+                    if v.is_empty() {
+                        info.dict_delete(k)?;
+                    } else {
+                        info.dict_put(k, doc.new_string(&v)?)?;
+                    }
+                }
+                Some(vec![])
+            }
+        })
+    }
+
+    // ---------- Speichern ----------
+
+    fn save(&mut self, path: &Path, opts: &SaveOpts) -> R<()> {
+        let doc = self.doc()?;
+        let mut wo = PdfWriteOptions::default();
+        wo.set_compress(true).set_compress_fonts(true).set_compress_images(true).set_garbage_level(1);
+        if let Some(pw) = &opts.password {
+            wo.set_encryption(Encryption::Aes256).set_user_password(pw).set_owner_password(pw);
+        }
+        // In eine temporäre Datei schreiben und atomar umbenennen:
+        // so geht bei einem Fehler nie das Original kaputt, und MuPDF kann
+        // weiterhin aus der alten (noch geöffneten) Datei lesen.
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let tmp = dir.join(format!(
+            ".{}.tmp{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("pdf"),
+            std::process::id()
+        ));
+        doc.save_with_options(tmp.to_string_lossy().as_ref(), wo)?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            err(e)
+        })?;
+        Ok(())
+    }
+
+    fn export(&self, pages: &[usize], path: &Path) -> R<()> {
+        let mut out = PdfDocument::new();
+        out.insert_pdf(
+            self.doc()?,
+            InsertPdfOptions { source_pages: PageSelection::Pages(pages.to_vec()), ..Default::default() },
+        )?;
+        let mut wo = PdfWriteOptions::default();
+        wo.set_compress(true).set_garbage_level(3);
+        out.save_with_options(path.to_string_lossy().as_ref(), wo)
+    }
+}
+
+fn from_annot_color(c: mupdf::color::AnnotationColor) -> Option<Rgb> {
+    use mupdf::color::AnnotationColor as C;
+    Some(match c {
+        C::Gray(g) => Rgb(g, g, g),
+        C::Rgb { red, green, blue } => Rgb(red, green, blue),
+        C::Cmyk { cyan, magenta, yellow, key } => Rgb(
+            (1.0 - cyan) * (1.0 - key),
+            (1.0 - magenta) * (1.0 - key),
+            (1.0 - yellow) * (1.0 - key),
+        ),
+    })
+}
+
+fn conv_outline(o: &mupdf::Outline) -> OutlineItem {
+    OutlineItem {
+        title: o.title.clone(),
+        page: o.dest.as_ref().map(|d| d.loc.page_number as usize),
+        children: o.down.iter().map(conv_outline).collect(),
+    }
+}
+
+fn dest_y(k: &mupdf::DestinationKind) -> Option<f32> {
+    use mupdf::DestinationKind as K;
+    match *k {
+        K::FitH { top } | K::FitBH { top } => top,
+        K::XYZ { top, .. } => top,
+        K::FitR { top, .. } => Some(top),
+        _ => None,
+    }
+}
+
+fn checkbox_on_state(a: &PdfAnnotation) -> Option<String> {
+    let ap = a.object().get_dict("AP").ok()??;
+    let n = ap.get_dict("N").ok()??;
+    for i in 0..n.dict_len().ok()? {
+        let k = n.get_dict_key(i as i32).ok()??;
+        let name = String::from_utf8_lossy(&k.as_name().ok()?).into_owned();
+        if name != "Off" {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn move_annot(a: &mut PdfAnnotation, dx: f32, dy: f32) -> R<()> {
+    let sh = |p: Point| Point { x: p.x + dx, y: p.y + dy };
+    let shr = |r: Rect| Rect { x0: r.x0 + dx, y0: r.y0 + dy, x1: r.x1 + dx, y1: r.y1 + dy };
+    use PdfAnnotationType as T;
+    match a.r#type()? {
+        T::Ink => {
+            let ink = a.ink_list()?;
+            a.set_ink_list(ink.into_iter().map(|s| s.into_iter().map(sh).collect::<Vec<_>>()))?;
+        }
+        T::Line => {
+            let (p, q) = a.line()?;
+            a.set_line(sh(p), sh(q))?;
+        }
+        T::Polygon | T::PolyLine => {
+            let v = a.vertices()?;
+            a.set_vertices(v.into_iter().map(sh))?;
+        }
+        T::Highlight | T::Underline | T::StrikeOut | T::Squiggly => {
+            let q = a.quad_points()?;
+            a.set_quad_points(
+                q.into_iter()
+                    .map(|q| Quad { ul: sh(q.ul), ur: sh(q.ur), ll: sh(q.ll), lr: sh(q.lr) })
+                    .collect::<Vec<_>>(),
+            )?;
+        }
+        _ => {
+            let r = a.rect()?;
+            a.set_rect(shr(r))?;
+        }
+    }
+    Ok(())
+}
