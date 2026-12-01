@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/de/arnholdt/PdfEditor">
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-select-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-highlight-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-pen-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-text-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-note-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-rect-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-ellipse-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-line-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-arrow-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/pdf-redact-symbolic.svg</file>
+  </gresource>
+</gresources>

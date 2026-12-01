@@ -138,6 +138,8 @@ pub struct WidgetInfo {
     pub value: String,
     pub name: String,
     pub readonly: bool,
+    /// Auswahlmöglichkeiten bei Combo-/Listboxen
+    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +443,7 @@ impl Engine {
                 value: w.value().ok().flatten().unwrap_or_default(),
                 name: w.label().ok().flatten().or(w.name().ok().flatten()).unwrap_or_default(),
                 readonly: w.is_readonly().unwrap_or(false),
+                options: choice_options(w.annotation()),
             });
         }
         if let Ok(links) = p.links() {
@@ -874,6 +877,25 @@ fn dest_y(k: &mupdf::DestinationKind) -> Option<f32> {
     }
 }
 
+fn choice_options(a: &PdfAnnotation) -> Vec<String> {
+    let mut out = vec![];
+    let Ok(Some(opt)) = a.object().get_dict_inheritable("Opt") else { return out };
+    let n = opt.len().unwrap_or(0);
+    for i in 0..n {
+        let Ok(Some(item)) = opt.get_array(i as i32) else { continue };
+        // Eintrag ist entweder "Text" oder [Exportwert, Anzeigetext]
+        let s = if item.is_array().unwrap_or(false) {
+            item.get_array(0).ok().flatten().and_then(|v| v.as_string().ok())
+        } else {
+            item.as_string().ok()
+        };
+        if let Some(s) = s {
+            out.push(s);
+        }
+    }
+    out
+}
+
 fn checkbox_on_state(a: &PdfAnnotation) -> Option<String> {
     let ap = a.object().get_dict("AP").ok()??;
     let n = ap.get_dict("N").ok()??;
@@ -918,4 +940,255 @@ fn move_annot(a: &mut PdfAnnotation, dx: f32, dy: f32) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sample.pdf");
+
+    struct T {
+        tx: Sender<Cmd>,
+        rx: async_channel::Receiver<Event>,
+    }
+
+    impl T {
+        fn open(path: &str) -> (T, DocInfo) {
+            let (etx, erx) = async_channel::unbounded();
+            let t = T { tx: spawn(etx), rx: erx };
+            t.tx.send(Cmd::Open { path: path.into(), password: None }).unwrap();
+            let info = match t.next() {
+                Event::Opened(i) => i,
+                _ => panic!("Öffnen fehlgeschlagen"),
+            };
+            (t, info)
+        }
+        fn next(&self) -> Event {
+            let start = std::time::Instant::now();
+            loop {
+                if let Ok(e) = self.rx.try_recv() {
+                    return e;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "Zeitüberschreitung");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        /// Befehl senden und auf `Changed` warten
+        fn edit(&self, e: Edit) -> DocInfo {
+            self.tx.send(Cmd::Edit(e)).unwrap();
+            self.changed()
+        }
+        fn changed(&self) -> DocInfo {
+            loop {
+                match self.next() {
+                    Event::Changed { info, .. } => return info,
+                    Event::Error(e) => panic!("Engine-Fehler: {e}"),
+                    _ => {}
+                }
+            }
+        }
+        fn meta(&self, page: usize) -> PageMeta {
+            self.tx.send(Cmd::PageMeta { page }).unwrap();
+            loop {
+                if let Event::PageMeta { meta, .. } = self.next() {
+                    return meta;
+                }
+            }
+        }
+        fn save(&self, path: &Path, opts: SaveOpts) {
+            self.tx.send(Cmd::Save { path: path.into(), opts }).unwrap();
+            loop {
+                match self.next() {
+                    Event::Saved { .. } => return,
+                    Event::Error(e) => panic!("Speichern: {e}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pdfed-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(name);
+        std::fs::copy(SAMPLE, &p).unwrap();
+        p
+    }
+
+    fn q(x0: f32, y0: f32, x1: f32, y1: f32) -> Quad {
+        Rect { x0, y0, x1, y1 }.quad()
+    }
+
+    #[test]
+    fn annotationen_rueckgaengig_und_speichern() {
+        let p = tmp("annot.pdf");
+        let (t, info) = T::open(p.to_str().unwrap());
+        assert_eq!(info.pages.len(), 7);
+        assert!(!info.dirty);
+        let pt = |x, y| Point { x, y };
+        t.edit(Edit::AddInk { page: 0, strokes: vec![vec![pt(100., 100.), pt(200., 150.)]], color: Rgb(1., 0., 0.), width: 2., opacity: 1. });
+        t.edit(Edit::AddMarkup { page: 0, kind: Markup::Highlight, quads: vec![q(72., 72., 300., 90.)], color: Rgb(1., 1., 0.) });
+        t.edit(Edit::AddShape { page: 0, kind: Shape::Arrow, a: pt(50., 50.), b: pt(150., 80.), color: Rgb(0., 0., 1.), fill: None, width: 1.5 });
+        t.edit(Edit::AddFreeText { page: 0, rect: Rect { x0: 100., y0: 300., x1: 300., y1: 330. }, text: "Hallo".into(), size: 12., color: Rgb(0., 0., 0.) });
+        assert_eq!(t.meta(0).annots.len(), 4);
+        // Rückgängig: Textfeld weg
+        t.tx.send(Cmd::Undo).unwrap();
+        let info = t.changed();
+        assert!(info.can_redo && info.dirty);
+        assert_eq!(t.meta(0).annots.len(), 3);
+        // Wiederholen und erneut rückgängig
+        t.tx.send(Cmd::Redo).unwrap();
+        t.changed();
+        assert_eq!(t.meta(0).annots.len(), 4);
+        t.tx.send(Cmd::Undo).unwrap();
+        t.changed();
+        // Verschieben, Kommentar, Löschen
+        let ink = t.meta(0).annots.iter().find(|a| a.kind == PdfAnnotationType::Ink).unwrap().clone();
+        t.edit(Edit::MoveAnnot { page: 0, idx: ink.idx, dx: 10., dy: 20. });
+        let moved = t.meta(0).annots.iter().find(|a| a.kind == PdfAnnotationType::Ink).unwrap().rect;
+        assert!((moved.y0 - ink.rect.y0 - 20.).abs() < 0.5, "{moved:?} vs {:?}", ink.rect);
+        t.edit(Edit::SetAnnotContents { page: 0, idx: ink.idx, text: "Kommentar".into() });
+        assert_eq!(t.meta(0).annots.iter().find(|a| a.idx == ink.idx).unwrap().contents, "Kommentar");
+        let arrow = t.meta(0).annots.iter().find(|a| a.kind == PdfAnnotationType::Line).unwrap().idx;
+        let info = t.edit(Edit::DeleteAnnot { page: 0, idx: arrow });
+        assert!(info.dirty);
+        // Über das Original speichern, neu öffnen
+        t.save(&p, SaveOpts::default());
+        let (t2, info2) = T::open(p.to_str().unwrap());
+        assert!(!info2.dirty);
+        let kinds: Vec<_> = t2.meta(0).annots.iter().map(|a| a.kind).collect();
+        assert_eq!(kinds, vec![PdfAnnotationType::Ink, PdfAnnotationType::Highlight]);
+    }
+
+    #[test]
+    fn formulare_ausfuellen() {
+        let p = tmp("form.pdf");
+        let (t, _) = T::open(p.to_str().unwrap());
+        let m = t.meta(4);
+        let find = |m: &PageMeta, k: WidgetType| m.widgets.iter().find(|w| w.kind == k).unwrap().clone();
+        let text = find(&m, WidgetType::Text);
+        let check = find(&m, WidgetType::Checkbox);
+        let combo = find(&m, WidgetType::Combobox);
+        assert_eq!(combo.options, vec!["Rot", "Grün", "Blau"]);
+        t.edit(Edit::SetField { page: 4, xref: text.xref, value: "Lennart".into() });
+        t.edit(Edit::SetField { page: 4, xref: combo.xref, value: "Blau".into() });
+        t.edit(Edit::ToggleCheckbox { page: 4, xref: check.xref });
+        let m = t.meta(4);
+        assert_eq!(find(&m, WidgetType::Text).value, "Lennart");
+        assert_eq!(find(&m, WidgetType::Combobox).value, "Blau");
+        let on = find(&m, WidgetType::Checkbox).value;
+        assert_ne!(on, "Off");
+        t.save(&p, SaveOpts::default());
+        let (t2, _) = T::open(p.to_str().unwrap());
+        let m = t2.meta(4);
+        assert_eq!(find(&m, WidgetType::Text).value, "Lennart");
+        assert_eq!(find(&m, WidgetType::Checkbox).value, on);
+        // zweites Umschalten = wieder aus
+        t2.edit(Edit::ToggleCheckbox { page: 4, xref: check.xref });
+        assert_eq!(find(&t2.meta(4), WidgetType::Checkbox).value, "Off");
+    }
+
+    #[test]
+    fn seitenoperationen() {
+        let p = tmp("pages.pdf");
+        let (t, info) = T::open(p.to_str().unwrap());
+        let (w0, h0) = (info.pages[0].w, info.pages[0].h);
+        let i = t.edit(Edit::RotatePages { pages: vec![0], delta: 90 });
+        assert!((i.pages[0].w - h0).abs() < 0.5 && (i.pages[0].h - w0).abs() < 0.5, "gedreht");
+        let i = t.edit(Edit::InsertBlank { at: 1, w: 300., h: 400. });
+        assert_eq!(i.pages.len(), 8);
+        assert_eq!((i.pages[1].w, i.pages[1].h), (300., 400.));
+        let i = t.edit(Edit::MovePage { from: 1, to: 7 });
+        assert_eq!((i.pages[7].w, i.pages[7].h), (300., 400.));
+        let i = t.edit(Edit::DuplicatePage { page: 2 });
+        assert_eq!(i.pages.len(), 9);
+        let i = t.edit(Edit::DeletePages { pages: vec![7, 8, 3] });
+        assert_eq!(i.pages.len(), 6);
+        let i = t.edit(Edit::InsertPdf { at: 6, path: SAMPLE.into() });
+        assert_eq!(i.pages.len(), 13);
+        // alle Seiten löschen ist verboten
+        t.tx.send(Cmd::Edit(Edit::DeletePages { pages: (0..13).collect() })).unwrap();
+        loop {
+            match t.next() {
+                Event::Error(_) => break,
+                Event::Changed { .. } => {}
+                _ => {}
+            }
+        }
+        // Export
+        let out = p.with_file_name("export.pdf");
+        t.tx.send(Cmd::Export { pages: vec![0, 2], path: out.clone() }).unwrap();
+        loop {
+            if let Event::Exported { .. } = t.next() {
+                break;
+            }
+        }
+        let (_, ei) = T::open(out.to_str().unwrap());
+        assert_eq!(ei.pages.len(), 2);
+    }
+
+    #[test]
+    fn suche_und_text() {
+        let (t, _) = T::open(SAMPLE);
+        t.tx.send(Cmd::Search { query: "Formular".into(), id: 7 }).unwrap();
+        let mut pages = vec![];
+        loop {
+            match t.next() {
+                Event::SearchHits { id: 7, page, .. } => pages.push(page),
+                Event::SearchDone { id: 7 } => break,
+                _ => {}
+            }
+        }
+        assert!(pages.contains(&0) && pages.contains(&4), "{pages:?}");
+        t.tx.send(Cmd::PageText { page: 0 }).unwrap();
+        loop {
+            if let Event::PageText { chars, .. } = t.next() {
+                let s: String = chars.iter().map(|c| c.c).collect();
+                assert!(s.contains("Testdokument"));
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn schwaerzen_entfernt_text() {
+        let p = tmp("redact.pdf");
+        let (t, _) = T::open(p.to_str().unwrap());
+        // Titelzeile auf Seite 1 suchen und schwärzen
+        t.tx.send(Cmd::Search { query: "Testdokument".into(), id: 1 }).unwrap();
+        let hit = loop {
+            if let Event::SearchHits { page: 0, quads, .. } = t.next() {
+                break quads[0].clone();
+            }
+        };
+        let r = Rect { x0: hit.ul.x - 2., y0: hit.ul.y - 2., x1: hit.lr.x + 2., y1: hit.lr.y + 2. };
+        t.edit(Edit::AddRedact { page: 0, rect: r });
+        t.edit(Edit::ApplyRedactions);
+        t.tx.send(Cmd::PageText { page: 0 }).unwrap();
+        loop {
+            if let Event::PageText { chars, .. } = t.next() {
+                let s: String = chars.iter().map(|c| c.c).collect();
+                assert!(!s.contains("Testdokument"), "Text noch vorhanden");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn passwortschutz() {
+        let p = tmp("pw.pdf");
+        let (t, _) = T::open(p.to_str().unwrap());
+        let out = p.with_file_name("pw-out.pdf");
+        t.save(&out, SaveOpts { password: Some("geheim".into()) });
+        let (etx, erx) = async_channel::unbounded();
+        let tx = spawn(etx);
+        tx.send(Cmd::Open { path: out.clone(), password: None }).unwrap();
+        assert!(matches!(erx.recv_blocking().unwrap(), Event::NeedPassword { retry: false }));
+        tx.send(Cmd::Open { path: out.clone(), password: Some("falsch".into()) }).unwrap();
+        assert!(matches!(erx.recv_blocking().unwrap(), Event::NeedPassword { retry: true }));
+        tx.send(Cmd::Open { path: out, password: Some("geheim".into()) }).unwrap();
+        assert!(matches!(erx.recv_blocking().unwrap(), Event::Opened(_)));
+    }
 }

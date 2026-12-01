@@ -1,0 +1,16 @@
+\documentclass[a4paper]{article}
+\usepackage[utf8]{inputenc}\usepackage[T1]{fontenc}\usepackage{lmodern}
+\usepackage{lipsum}\usepackage{hyperref}
+\title{Testdokument PDF-Editor}\author{Test}
+\begin{document}\maketitle\tableofcontents
+\section{Einleitung}\lipsum[1-3] Siehe \autoref{sec:form} und \url{https://example.org}.
+\section{Methoden}\subsection{Radon-Transformation}\lipsum[4-8]\subsection{Interpolation}\lipsum[9-12]
+\section{Ergebnisse}\lipsum[13-20]
+\section{Formular}\label{sec:form}
+\begin{Form}
+\TextField[name=vorname,width=6cm]{Vorname:}\par\medskip
+\CheckBox[name=zustimmung]{Ich stimme zu}\par\medskip
+\ChoiceMenu[combo,name=farbe,width=4cm]{Farbe:}{Rot,Grün,Blau}
+\end{Form}
+\section{Anhang}\lipsum[21-30]
+\end{document}
