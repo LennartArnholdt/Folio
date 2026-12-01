@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#eceff3"/>
+    </linearGradient>
+    <linearGradient id="pen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3584e4"/>
+      <stop offset="1" stop-color="#1a5fb4"/>
+    </linearGradient>
+  </defs>
+  <!-- Schatten -->
+  <path d="M26 14h56l26 26v76a6 6 0 0 1-6 6H26a6 6 0 0 1-6-6V20a6 6 0 0 1 6-6z" fill="#000" opacity=".18" transform="translate(0 3)"/>
+  <!-- Seite -->
+  <path d="M26 12h56l26 26v76a6 6 0 0 1-6 6H26a6 6 0 0 1-6-6V18a6 6 0 0 1 6-6z" fill="url(#page)"/>
+  <!-- Eselsohr -->
+  <path d="M82 12v20a6 6 0 0 0 6 6h20z" fill="#c0c8d2"/>
+  <!-- Textzeilen -->
+  <g fill="#9aa4b1">
+    <rect x="34" y="34" width="38" height="5" rx="2.5"/>
+    <rect x="34" y="50" width="60" height="5" rx="2.5"/>
+    <rect x="34" y="78" width="52" height="5" rx="2.5"/>
+    <rect x="34" y="92" width="40" height="5" rx="2.5"/>
+  </g>
+  <!-- Markierung -->
+  <rect x="30" y="61" width="66" height="13" rx="3" fill="#f6d32d" opacity=".9"/>
+  <rect x="34" y="65" width="56" height="5" rx="2.5" fill="#7d6608"/>
+  <!-- Stift -->
+  <g transform="rotate(45 92 92)">
+    <rect x="86" y="52" width="13" height="54" rx="3" fill="url(#pen)"/>
+    <rect x="86" y="52" width="13" height="9" rx="3" fill="#99c1f1"/>
+    <path d="M86 106h13l-6.5 13z" fill="#f9e5c4"/>
+    <path d="M90.3 114.6h4.4l-2.2 4.4z" fill="#241f31"/>
+  </g>
+</svg>

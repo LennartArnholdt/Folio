@@ -59,7 +59,7 @@ impl Win {
 
         // ---- Kopfleiste ----
         let header = adw::HeaderBar::new();
-        let title = adw::WindowTitle::new("PDF Editor", "");
+        let title = adw::WindowTitle::new("Folio", "");
         header.set_title_widget(Some(&title));
 
         let open_btn = gtk::Button::builder().icon_name("document-open-symbolic").tooltip_text("Öffnen (Strg+O)").action_name("win.open").build();
@@ -247,7 +247,7 @@ impl Win {
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title("PDF Editor")
+            .title("Folio")
             .default_width(1200)
             .default_height(860)
             .content(&tv)
@@ -417,11 +417,11 @@ impl Win {
             }
             self.page_total.set_label(&format!("/ {n}"));
             self.zoom_label.set_label(&format!("{:.0} %", d.zoom() * 100.0));
-            self.window.set_title(Some(&format!("{} – PDF Editor", d.file_name())));
+            self.window.set_title(Some(&format!("{} – Folio", d.file_name())));
         } else {
-            self.title.set_title("PDF Editor");
+            self.title.set_title("Folio");
             self.title.set_subtitle("");
-            self.window.set_title(Some("PDF Editor"));
+            self.window.set_title(Some("Folio"));
         }
         self.osd.set_visible(has);
         self.main_stack.set_visible_child_name(if self.tabs.n_pages() > 0 { "tabs" } else { "empty" });
@@ -990,8 +990,8 @@ impl Win {
         add("shortcuts", Box::new(|w| w.shortcuts()));
         add("about", Box::new(|w| {
             let about = adw::AboutDialog::builder()
-                .application_name("PDF Editor")
-                .application_icon("x-office-document")
+                .application_name("Folio")
+                .application_icon("de.arnholdt.PdfEditor")
                 .version(env!("CARGO_PKG_VERSION"))
                 .comments("Schneller PDF-Betrachter und -Editor auf Basis von MuPDF")
                 .license_type(gtk::License::Agpl30)
@@ -1208,7 +1208,7 @@ fn build_main_menu() -> gio::Menu {
     m.append_section(None, &v);
     let a = gio::Menu::new();
     a.append(Some("Tastenkürzel"), Some("win.shortcuts"));
-    a.append(Some("Über PDF Editor"), Some("win.about"));
+    a.append(Some("Über Folio"), Some("win.about"));
     m.append_section(None, &a);
     m
 }

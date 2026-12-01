@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Folio
+GenericName=PDF-Editor
+Comment=PDFs ansehen, kommentieren, ausfüllen und bearbeiten
+Exec=folio %F
+Icon=de.arnholdt.PdfEditor
+Terminal=false
+Categories=Office;Viewer;Graphics;GTK;
+MimeType=application/pdf;
+Keywords=PDF;Dokument;Annotation;Formular;Markieren;Schwärzen;
+StartupNotify=true
+StartupWMClass=de.arnholdt.PdfEditor

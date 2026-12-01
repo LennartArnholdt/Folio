@@ -22,15 +22,22 @@ pagecanvas { background-color: alpha(@window_fg_color, 0.07); }
 ";
 
 fn main() -> glib::ExitCode {
+    // Einzelinstanz: weitere Aufrufe öffnen ihre Dateien als Tabs im
+    // laufenden Fenster. Automatisierte Tests laufen getrennt davon.
+    let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
+    if std::env::var_os("PDFED_SHOT").is_some() {
+        flags |= gio::ApplicationFlags::NON_UNIQUE;
+    }
     gio::resources_register_include!("resources.gresource").expect("Ressourcen");
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
+        .flags(flags)
         .build();
 
     app.connect_startup(|app| {
         let css = gtk::CssProvider::new();
         css.load_from_string(CSS);
+        gtk::Window::set_default_icon_name(APP_ID);
         gtk::style_context_add_provider_for_display(
             &gtk::gdk::Display::default().unwrap(),
             &css,
