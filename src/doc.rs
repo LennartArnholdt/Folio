@@ -171,6 +171,9 @@ enum Drag {
 struct State {
     info: Option<DocInfo>,
     version: u64,
+    /// Gerade abgeschlossene Striche, bis die neu gerenderte Seite da ist
+    /// (sonst verschwinden sie kurz): (Seite, Version davor, Punkte, Farbe, Breite)
+    ghosts: Vec<(usize, u64, Vec<Point>, Rgb, f32)>,
     zoom: f64,
     fit: Option<Fit>,
     layout: Vec<PR>,
@@ -552,6 +555,7 @@ impl Doc {
                         st.pending.remove(&page);
                     }
                     st.tex.insert(page, Tex { scale, stale: false, t: tex });
+                    st.ghosts.retain(|g| !(g.0 == page && version > g.1));
                     drop(st);
                     self.canvas.queue_draw();
                 }
@@ -615,7 +619,11 @@ impl Doc {
                 let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 self.toast(&format!("Seiten als „{name}“ exportiert"));
             }
-            Event::Error(e) => self.toast(&e),
+            Event::Error(e) => {
+                self.st.borrow_mut().ghosts.clear();
+                self.canvas.queue_draw();
+                self.toast(&e)
+            }
         }
     }
 
@@ -1090,6 +1098,19 @@ impl Doc {
         let c = self.tools.color.get();
         let col = rgba(c.0, c.1, c.2, 1.0);
         let lw = (self.tools.width.get() as f64 * st.zoom).max(1.0) as f32;
+        for (page, _, pts, c, w) in &st.ghosts {
+            let b = gsk::PathBuilder::new();
+            let (x, y) = self.page_to_view(&st, *page, pts[0]);
+            b.move_to(x as f32, y as f32);
+            for pt in &pts[1..] {
+                let (x, y) = self.page_to_view(&st, *page, *pt);
+                b.line_to(x as f32, y as f32);
+            }
+            let stroke = gsk::Stroke::new((*w as f64 * st.zoom).max(1.0) as f32);
+            stroke.set_line_cap(gsk::LineCap::Round);
+            stroke.set_line_join(gsk::LineJoin::Round);
+            s.append_stroke(&b.to_path(), &stroke, &rgba(c.0, c.1, c.2, 1.0));
+        }
         match &*self.drag.borrow() {
             Drag::Erase { page, hits, at } => {
                 // vorgemerkte Striche rot hervorheben, Radierer als Kreis
@@ -1596,7 +1617,16 @@ impl Doc {
                 }
                 self.notify();
             }
-            Drag::Ink { page, pts, color } => {
+            Drag::Ink { page, mut pts, color } => {
+                if pts.len() == 1 {
+                    let p = pts[0];
+                    pts.push(Point { x: p.x + 0.3, y: p.y });
+                }
+                {
+                    let mut st = self.st.borrow_mut();
+                    let v = st.version;
+                    st.ghosts.push((page, v, pts.clone(), color, self.tools.width.get()));
+                }
                 if pts.len() >= 2 {
                     self.edit(Edit::AddInk { page, strokes: vec![pts], color, width: self.tools.width.get(), opacity: 1.0 });
                 } else if let Some(&p) = pts.first() {
