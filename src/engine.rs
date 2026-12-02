@@ -704,18 +704,31 @@ impl Engine {
             }
             Edit::AddImage { page, rect, path } => {
                 let data = std::fs::read(&path).map_err(err)?;
-                let hint = path.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase());
                 let mut p = doc.load_pdf_page(page as i32)?;
-                // insert_image erwartet PDF-Koordinaten (Ursprung unten links),
-                // wir arbeiten in Seitenkoordinaten (oben links, gedreht)
+                // Bestehenden Inhalt in q…Q kapseln: viele PDFs (Browser,
+                // Office) lassen eine gespiegelte Transformation offen, die
+                // sonst auf das Bild durchschlägt (kopfüber, falsche Stelle)
+                p.wrap_contents(doc)?;
+                let img = doc.add_image(&mupdf::Image::from_bytes(&data)?)?;
+                let xref = img.as_indirect()?;
+                let name = format!("FolioImg{xref}");
+                let mut res = p.resources()?;
+                let mut xobj = match res.get_dict("XObject")? {
+                    Some(x) => x,
+                    None => {
+                        let d = doc.new_dict()?;
+                        res.dict_put("XObject", d)?;
+                        res.get_dict("XObject")?.ok_or_else(|| err("XObject"))?
+                    }
+                };
+                xobj.dict_put(name.as_str(), img)?;
+                // Einheitsquadrat des Bildes (Ursprung unten links) -> Rechteck
+                // in Seitenkoordinaten (oben links) -> PDF-Raum der Seite
                 let inv = p.ctm()?.invert().ok_or_else(|| err("Seitenmatrix nicht invertierbar"))?;
-                let rect = rect.transform(&inv);
-                p.insert_image(
-                    doc,
-                    rect,
-                    mupdf::pdf::page::PageImageSource::Bytes { data: &data, format_hint: hint.as_deref() },
-                    Default::default(),
-                )?;
+                let mut m = Matrix::new(rect.x1 - rect.x0, 0.0, 0.0, -(rect.y1 - rect.y0), rect.x0, rect.y1);
+                m.concat(inv);
+                let cs = format!("q {} {} {} {} {} {} cm /{name} Do Q\n", m.a, m.b, m.c, m.d, m.e, m.f);
+                p.insert_contents(doc, cs.as_bytes(), true)?;
                 Some(vec![page])
             }
             Edit::DeleteAnnot { page, idx } => {
@@ -1341,6 +1354,51 @@ mod tests {
         let tx2 = spawn(etx2);
         tx2.send(Cmd::Open { path: out, password: None }).unwrap();
         assert!(matches!(erx2.recv_blocking().unwrap(), Event::NeedPassword { .. }), "Schutz verloren");
+    }
+
+    /// Farbe eines Seitenpixels (Seitenkoordinaten, 1:1 gerendert)
+    fn pixel(doc: &PdfDocument, page: i32, x: f32, y: f32) -> (u8, u8, u8) {
+        let p = doc.load_page(page).unwrap();
+        let pix = p.to_pixmap(&Matrix::new_scale(1.0, 1.0), &Colorspace::device_rgb(), false, true).unwrap();
+        let s = pix.samples();
+        let i = (y as usize) * pix.stride() as usize + (x as usize) * 3;
+        (s[i], s[i + 1], s[i + 2])
+    }
+
+    #[test]
+    fn bild_ausrichtung_auch_bei_gespiegeltem_inhalt() {
+        let dir = std::env::temp_dir().join(format!("pdfed-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Bild: obere Hälfte rot, untere blau
+        let png = dir.join("rb.png");
+        let mut pix = mupdf::Pixmap::new_with_w_h(&Colorspace::device_rgb(), 20, 20, false).unwrap();
+        for y in 0..20 {
+            for x in 0..20 {
+                let c = if y < 10 { [255, 0, 0] } else { [0, 0, 255] };
+                pix.set_pixel(x, y, mupdf::pixmap::Pixel::new(c.to_vec())).unwrap();
+            }
+        }
+        pix.save_as(png.to_str().unwrap(), mupdf::ImageFormat::PNG).unwrap();
+        // Seite 0 normal, Seite 1 mit offener Spiegelung wie aus dem Browser
+        let mut doc = PdfDocument::new();
+        doc.new_page(mupdf::Size { width: 400., height: 400. }).unwrap();
+        let mut p1 = doc.new_page(mupdf::Size { width: 400., height: 400. }).unwrap();
+        p1.insert_contents(&mut doc, b"1 0 0 -1 0 400 cm\n", false).unwrap();
+        drop(p1);
+        let path = dir.join("flip.pdf");
+        doc.save(path.to_str().unwrap()).unwrap();
+
+        let (t, _) = T::open(path.to_str().unwrap());
+        for page in 0..2 {
+            t.edit(Edit::AddImage { page, rect: Rect { x0: 100., y0: 50., x1: 200., y1: 150. }, path: png.clone() });
+        }
+        t.save(&path, SaveOpts::default());
+        let doc = PdfDocument::open(path.to_str().unwrap()).unwrap();
+        for page in 0..2 {
+            assert_eq!(pixel(&doc, page, 150., 60.), (255, 0, 0), "Seite {page}: oben nicht rot");
+            assert_eq!(pixel(&doc, page, 150., 140.), (0, 0, 255), "Seite {page}: unten nicht blau");
+            assert_eq!(pixel(&doc, page, 150., 300.), (255, 255, 255), "Seite {page}: Bild an falscher Stelle");
+        }
     }
 
     #[test]
