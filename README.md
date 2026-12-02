@@ -104,4 +104,4 @@ Ziehen mit der Maus), `PDFED_SHOT` speichert danach ein Bild des Fensters.
 
 ## Lizenz
 
-AGPL-3.0-or-later (wegen MuPDF).
+AGPL-3.0-or-later (wegen MuPDF), siehe [LICENSE](LICENSE).
