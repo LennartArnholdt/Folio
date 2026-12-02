@@ -1278,13 +1278,8 @@ impl Doc {
             }
         }
         match &*self.drag.borrow() {
-            Drag::Erase { page, at, .. } => {
-                // Radierer als Kreis
-                let (x, y) = self.page_to_view(&st, *page, *at);
-                let b = gsk::PathBuilder::new();
-                b.add_circle(&graphene::Point::new(x as f32, y as f32), 8.0);
-                s.append_stroke(&b.to_path(), &gsk::Stroke::new(1.5), &rgba(0.3, 0.3, 0.3, 0.9));
-            }
+            // Radierer zeigt sich über den Mauszeiger
+            Drag::Erase { .. } => {}
             Drag::Ink { page, pts, color: c } if pts.len() > 1 => {
                 let col = rgba(c.0, c.1, c.2, 1.0);
                 let b = gsk::PathBuilder::new();
@@ -1665,6 +1660,17 @@ impl Doc {
             }
             gdk::EventType::MotionNotify => {
                 if self.pen_btn.get() == 0 {
+                    // Schweben: Stiftspitze bzw. Radierer als Mauszeiger
+                    let eraser = ev.device_tool().is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser)
+                        || state.intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK);
+                    if eraser {
+                        self.canvas.set_cursor(Some(&pen_cursor(None)));
+                        return Stop;
+                    }
+                    if self.tools.tool.get() == Tool::Select {
+                        self.canvas.set_cursor(Some(&pen_cursor(Some(self.tools.color.for_tool(Tool::Pen)))));
+                        return Stop;
+                    }
                     return Proceed;
                 }
                 // verpasstes Abheben (z. B. Fokuswechsel)
@@ -1713,7 +1719,7 @@ impl Doc {
         };
         if erase {
             self.erase_at(pt);
-            self.canvas.set_cursor_from_name(Some("crosshair"));
+            self.canvas.set_cursor(Some(&pen_cursor(None)));
         }
         self.canvas.queue_draw();
         true
@@ -1911,7 +1917,6 @@ impl Doc {
                 self.notify();
             }
             Drag::Erase { mut removed, annots, .. } => {
-                self.canvas.set_cursor_from_name(None);
                 if !removed.is_empty() || !annots.is_empty() {
                     // Positionen für Strg+Z in aufsteigender Reihenfolge
                     // wiederherstellbar machen: rückwärts entfernt -> umdrehen
@@ -2705,4 +2710,53 @@ fn seg_dist(a: Point, b: Point, c: Point, d: Point) -> f32 {
 /// Taste 2/3 ohne Druck = Stifttaste beim Schweben (Wayland)
 fn barrel_only_hover(ev: &gdk::Event) -> bool {
     ev.axis(gdk::AxisUse::Pressure).is_some_and(|p| p <= 0.0)
+}
+
+/// Mauszeiger für den Stift: `Some(farbe)` = Punkt in Stiftfarbe,
+/// `None` = Radierer-Kreis (so groß wie der Radierbereich)
+fn pen_cursor(color: Option<Rgb>) -> gdk::Cursor {
+    thread_local! {
+        static CACHE: RefCell<Vec<(Option<(u8, u8, u8)>, gdk::Cursor)>> = const { RefCell::new(Vec::new()) };
+    }
+    let key = color.map(|c| ((c.0 * 255.0) as u8, (c.1 * 255.0) as u8, (c.2 * 255.0) as u8));
+    if let Some(c) = CACHE.with_borrow(|v| v.iter().find(|e| e.0 == key).map(|e| e.1.clone())) {
+        return c;
+    }
+    // Pixel: Abstand zur Mitte -> Farbe (nicht vormultipliziert)
+    let (n, paint): (i32, Box<dyn Fn(f32) -> [f32; 4]>) = match key {
+        Some((r, g, b)) => {
+            let col = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+            (9, Box::new(move |d: f32| {
+                // gefüllter Punkt mit hellem Rand (sichtbar auf dunklem Grund)
+                let core = (2.6 - d).clamp(0.0, 1.0);
+                let rim = (3.8 - d).clamp(0.0, 1.0);
+                let a = rim;
+                let k = if a > 0.0 { core / a } else { 0.0 };
+                [col[0] * k + (1.0 - k), col[1] * k + (1.0 - k), col[2] * k + (1.0 - k), a * if core > 0.0 { 1.0 } else { 0.85 }]
+            }))
+        }
+        None => (21, Box::new(|d: f32| {
+            // dunkler Ring mit hellem Saum, innen leicht abgedunkelt
+            let ring = (1.0 - (d - 8.0).abs()).clamp(0.0, 1.0);
+            let halo = (1.0 - (d - 8.0).abs() / 2.0).clamp(0.0, 1.0);
+            let fill = if d < 8.0 { 0.12 } else { 0.0 };
+            let a = ring.max(halo * 0.8).max(fill);
+            let v = if ring > 0.3 { 0.2 } else if halo > 0.0 { 1.0 } else { 0.5 };
+            [v, v, v, a]
+        })),
+    };
+    let c = (n as f32 - 1.0) / 2.0;
+    let mut data = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let d = (x as f32 - c).hypot(y as f32 - c);
+            let [r, g, b, a] = paint(d);
+            data.extend([r, g, b, a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+        }
+    }
+    let tex = gdk::MemoryTexture::new(n, n, gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_owned(data), (n * 4) as usize);
+    let fallback = gdk::Cursor::from_name("crosshair", None);
+    let cursor = gdk::Cursor::from_texture(&tex, n / 2, n / 2, fallback.as_ref());
+    CACHE.with_borrow_mut(|v| v.push((key, cursor.clone())));
+    cursor
 }
