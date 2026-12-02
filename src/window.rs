@@ -759,7 +759,7 @@ impl Win {
         dlg.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
             if let Some(p) = res.ok().and_then(|f| f.path()) {
                 let at = d.target_pages().into_iter().max().unwrap_or(0) + 1;
-                d.edit(Edit::InsertPdf { at, path: p });
+                d.edit(Edit::InsertPdf { at, path: p, temp: false });
             }
         });
     }
@@ -790,6 +790,8 @@ impl Win {
             let Some(w) = w.upgrade() else { return };
             match res.ok().and_then(|f| f.path()) {
                 Some(p) => {
+                    let size = gdk::Texture::from_filename(&p).ok().map(|t| (t.width() as f32, t.height() as f32));
+                    w.tools.image_size.set(size);
                     *w.tools.image.borrow_mut() = Some(p);
                     w.toast("Bereich auf der Seite aufziehen, um das Bild zu platzieren");
                 }
@@ -800,6 +802,50 @@ impl Win {
                 }
             }
         });
+    }
+
+    /// Strg+V: Bild aus der Zwischenablage zum Platzieren vorbereiten
+    fn paste(self: &Rc<Self>) {
+        let cb = self.window.clipboard();
+        let formats = cb.formats();
+        let w = Rc::downgrade(self);
+        if formats.contains_type(gdk::Texture::static_type()) {
+            glib::spawn_future_local(async move {
+                let Some(w) = w.upgrade() else { return };
+                match cb.read_texture_future().await {
+                    Ok(Some(tex)) => w.place_pasted(tex),
+                    _ => w.toast("Zwischenablage enthält kein lesbares Bild"),
+                }
+            });
+        } else if formats.contains_type(gdk::FileList::static_type()) {
+            // kopierte Bilddatei aus dem Dateimanager
+            glib::spawn_future_local(async move {
+                let Some(w) = w.upgrade() else { return };
+                let Ok(v) = cb.read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT).await else { return };
+                let Ok(list) = v.get::<gdk::FileList>() else { return };
+                let tex = list.files().first().and_then(|f| gdk::Texture::from_file(f).ok());
+                match tex {
+                    Some(t) => w.place_pasted(t),
+                    None => w.toast("Die kopierte Datei ist kein Bild"),
+                }
+            });
+        } else {
+            self.toast("Kein Bild in der Zwischenablage");
+        }
+    }
+
+    fn place_pasted(self: &Rc<Self>, tex: gdk::Texture) {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = glib::user_runtime_dir().join(format!("folio-paste-{}-{n}.png", std::process::id()));
+        if tex.save_to_png(&path).is_err() {
+            return self.toast("Bild konnte nicht übernommen werden");
+        }
+        self.tools.image_size.set(Some((tex.width() as f32, tex.height() as f32)));
+        *self.tools.image.borrow_mut() = Some(path);
+        self.tools.image_once.set(true);
+        gio::prelude::ActionGroupExt::activate_action(&self.window, "tool", Some(&"image".to_variant()));
+        self.toast("Klicken oder Bereich aufziehen, um das Bild einzufügen (Esc bricht ab)");
     }
 
     fn properties(self: &Rc<Self>, doc: &Rc<Doc>) {
@@ -988,6 +1034,7 @@ impl Win {
             });
         }));
         add("shortcuts", Box::new(|w| w.shortcuts()));
+        add_doc("paste", Box::new(|w, _| w.paste()));
         add("about", Box::new(|w| {
             let about = adw::AboutDialog::builder()
                 .application_name("Folio")
@@ -1033,6 +1080,30 @@ impl Win {
             }
         });
         win.add_action(&gp);
+        // Test: "dropsim=<quell-tab-index>:<seiten>@<ziel>" legt Seiten im aktuellen Tab ab
+        let ds = gio::SimpleAction::new("dropsim", Some(glib::VariantTy::STRING));
+        let w = Rc::downgrade(self);
+        ds.connect_activate(move |_, v| {
+            let (Some(w), Some(v)) = (w.upgrade(), v.and_then(|v| v.str())) else { return };
+            let Some((spec, at)) = v.split_once('@') else { return };
+            let Some((idx, pages)) = spec.split_once(':') else { return };
+            let src = w.docs.borrow().get(idx.parse::<usize>().unwrap_or(0)).map(|(_, d)| d.clone());
+            if let (Some(src), Some(d), Ok(at)) = (src, w.current(), at.parse::<usize>()) {
+                d.drop_pages(&format!("folio-pages:{}:{pages}", src.id), at);
+            }
+        });
+        win.add_action(&ds);
+        // Test: Bilddatei in die Zwischenablage legen
+        let ci = gio::SimpleAction::new("clipimg", Some(glib::VariantTy::STRING));
+        let w = Rc::downgrade(self);
+        ci.connect_activate(move |_, v| {
+            if let (Some(w), Some(p)) = (w.upgrade(), v.and_then(|v| v.str())) {
+                if let Ok(t) = gdk::Texture::from_filename(p) {
+                    w.window.clipboard().set_texture(&t);
+                }
+            }
+        });
+        win.add_action(&ci);
         let sq = gio::SimpleAction::new("search-for", Some(glib::VariantTy::STRING));
         let w = Rc::downgrade(self);
         sq.connect_activate(move |_, v| {
@@ -1054,7 +1125,7 @@ impl Win {
             w.tools.tool.set(t);
             w.tools.color.set_tool(t);
             // passende Standardfarben
-            if t == Tool::Image {
+            if t == Tool::Image && !w.tools.image_once.get() {
                 w.choose_image();
             } else if t == Tool::Redact {
                 w.toast("Bereiche markieren, dann „Schwärzungen anwenden“");

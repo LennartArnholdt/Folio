@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use mupdf::pdf::{
-    InsertPdfOptions, InsertPosition, PageSelection, PdfAnnotation, PdfAnnotationType,
+    PageSelection, PdfObject, PdfAnnotation, PdfAnnotationType,
     PdfDocument, PdfPage, PdfWriteOptions,
 };
 use mupdf::pdf::document::Encryption;
@@ -71,8 +71,10 @@ pub enum Edit {
     DeletePages { pages: Vec<usize> },
     InsertBlank { at: usize, w: f32, h: f32 },
     DuplicatePage { page: usize },
-    MovePage { from: usize, to: usize },
-    InsertPdf { at: usize, path: PathBuf },
+    /// `temp`: Quelldatei danach löschen (Seiten aus anderem Tab)
+    InsertPdf { at: usize, path: PathBuf, temp: bool },
+    /// Mehrere Seiten an Position `to` (Index vor dem Verschieben) bewegen
+    MovePages { pages: Vec<usize>, to: usize },
     SetMetadata { title: String, author: String, subject: String, keywords: String },
 }
 
@@ -94,6 +96,8 @@ pub enum Cmd {
     Redo,
     Save { path: PathBuf, opts: SaveOpts },
     Export { pages: Vec<usize>, path: PathBuf },
+    /// Export mit direkter Antwort (Seiten in einen anderen Tab ziehen)
+    ExportSync { pages: Vec<usize>, path: PathBuf, reply: Sender<bool> },
     /// Synchroner Render für den Druck
     RenderSync { page: usize, scale: f32, reply: Sender<Option<Bitmap>> },
 }
@@ -340,6 +344,9 @@ impl Engine {
                 Ok(()) => self.send(Event::Exported { path }),
                 Err(e) => self.send(Event::Error(format!("Export fehlgeschlagen: {e}"))),
             },
+            Cmd::ExportSync { pages, path, reply } => {
+                let _ = reply.send(self.export(&pages, &path).is_ok());
+            }
             Cmd::RenderSync { page, scale, reply } => {
                 let _ = reply.send(self.render_bitmap(page, scale, false).ok());
             }
@@ -594,6 +601,16 @@ impl Engine {
         }
     }
 
+    fn insert_pdf(doc: &mut PdfDocument, at: usize, path: &Path) -> R<()> {
+        let src = PdfDocument::open(path.to_string_lossy().as_ref())?;
+        if src.needs_password()? {
+            return Err(err("Die einzufügende Datei ist passwortgeschützt"));
+        }
+        let n = doc.page_count()? as usize;
+        let pages: Vec<usize> = (0..src.page_count()? as usize).collect();
+        graft_pages(doc, &src, &pages, at.min(n))
+    }
+
     fn annot_at(page: &PdfPage, idx: usize) -> R<PdfAnnotation> {
         page.annotations().nth(idx).ok_or_else(|| err("Annotation nicht gefunden"))
     }
@@ -689,6 +706,10 @@ impl Engine {
                 let data = std::fs::read(&path).map_err(err)?;
                 let hint = path.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase());
                 let mut p = doc.load_pdf_page(page as i32)?;
+                // insert_image erwartet PDF-Koordinaten (Ursprung unten links),
+                // wir arbeiten in Seitenkoordinaten (oben links, gedreht)
+                let inv = p.ctm()?.invert().ok_or_else(|| err("Seitenmatrix nicht invertierbar"))?;
+                let rect = rect.transform(&inv);
                 p.insert_image(
                     doc,
                     rect,
@@ -774,18 +795,36 @@ impl Engine {
                 doc.duplicate_page(page)?;
                 None
             }
-            Edit::MovePage { from, to } => {
-                doc.move_page(from, to)?;
+            Edit::InsertPdf { at, path, temp } => {
+                let res = Self::insert_pdf(doc, at, &path);
+                if temp {
+                    let _ = std::fs::remove_file(&path);
+                }
+                res?;
                 None
             }
-            Edit::InsertPdf { at, path } => {
-                let src = PdfDocument::open(path.to_string_lossy().as_ref())?;
-                if src.needs_password()? {
-                    return Err(err("Die einzufügende Datei ist passwortgeschützt"));
-                }
+            Edit::MovePages { mut pages, to } => {
                 let n = doc.page_count()? as usize;
-                let target = if at >= n { InsertPosition::Append } else { InsertPosition::Before(at) };
-                doc.insert_pdf(&src, InsertPdfOptions { target, ..Default::default() })?;
+                pages.sort_unstable();
+                pages.dedup();
+                pages.retain(|&p| p < n);
+                let to = to.min(n);
+                let before = pages.iter().filter(|&&p| p < to).count();
+                let rest: Vec<usize> = (0..n).filter(|p| !pages.contains(p)).collect();
+                let idx = to - before;
+                let mut order = rest[..idx].to_vec();
+                order.extend(&pages);
+                order.extend(&rest[idx..]);
+                // cur[i] = ursprüngliche Seite an Position i
+                let mut cur: Vec<usize> = (0..n).collect();
+                for (i, &p) in order.iter().enumerate() {
+                    let pos = cur.iter().position(|&x| x == p).unwrap();
+                    if pos != i {
+                        doc.move_page(pos, i)?;
+                        let v = cur.remove(pos);
+                        cur.insert(i, v);
+                    }
+                }
                 None
             }
             Edit::SetMetadata { title, author, subject, keywords } => {
@@ -839,11 +878,10 @@ impl Engine {
     }
 
     fn export(&self, pages: &[usize], path: &Path) -> R<()> {
-        let mut out = PdfDocument::new();
-        out.insert_pdf(
-            self.doc()?,
-            InsertPdfOptions { source_pages: PageSelection::Pages(pages.to_vec()), ..Default::default() },
-        )?;
+        // Kopie des Dokuments, dann alle anderen Seiten löschen: so bleiben
+        // Annotationen, Formulare und Links vollständig erhalten
+        let mut out = PdfDocument::from_bytes(&self.snapshot()?)?;
+        out.select_pages(PageSelection::Pages(pages.to_vec()))?;
         let mut wo = PdfWriteOptions::default();
         wo.set_compress(true).set_garbage_level(3);
         out.save_with_options(path.to_string_lossy().as_ref(), wo)
@@ -885,6 +923,88 @@ fn choice_options(a: &PdfAnnotation) -> Vec<String> {
         }
     }
     out
+}
+
+/// Seiten aus `src` an Position `at` in `dst` einfügen, inklusive
+/// Annotationen. MuPDFs eigenes graft_page übernimmt keine /Annots.
+fn graft_pages(dst: &mut PdfDocument, src: &PdfDocument, pages: &[usize], at: usize) -> R<()> {
+    let mut map = dst.new_graft_map()?;
+    for (k, &sp) in pages.iter().enumerate() {
+        let sobj = src.find_page(sp as i32)?;
+        let mut np = dst.new_dict()?;
+        np.dict_put("Type", dst.new_name("Page")?)?;
+        // Resources/MediaBox/CropBox/Rotate können vom Seitenbaum geerbt sein
+        for key in ["Contents", "Resources", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox", "Rotate", "UserUnit", "Group"] {
+            if let Some(v) = sobj.get_dict_inheritable(key)? {
+                np.dict_put(key, map.graft_object(&v)?)?;
+            }
+        }
+        if let Some(annots) = sobj.get_dict("Annots")? {
+            let mut arr = dst.new_array()?;
+            for i in 0..annots.len()? {
+                let Some(a) = annots.get_array(i as i32)? else { continue };
+                let Some(copy) = clean_annot(&a)? else { continue };
+                let g = map.graft_object(&copy)?;
+                arr.array_push(dst.add_object(&g)?)?;
+            }
+            np.dict_put("Annots", arr)?;
+        }
+        let page_ref = dst.add_object(&np)?;
+        dst.insert_page((at + k) as i32, &page_ref)?;
+        // Rückverweis der Annotationen auf die neue Seite setzen
+        if let Some(arr) = page_ref.get_dict("Annots")? {
+            for i in 0..arr.len()? {
+                if let Some(mut a) = arr.get_array(i as i32)? {
+                    a.dict_put("P", page_ref.try_clone()?)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Flache Kopie einer Annotation ohne Verweise, die beim Kopieren ganze
+/// fremde Seiten nachziehen würden. `None` = nicht übernehmen.
+fn clean_annot(a: &PdfObject) -> R<Option<PdfObject>> {
+    let Some(d) = a.resolve()? else { return Ok(None) };
+    if !d.is_dict()? {
+        return Ok(None);
+    }
+    let subtype = d.get_dict("Subtype")?.and_then(|s| s.as_name().ok()).unwrap_or_default();
+    if subtype == b"Popup" {
+        return Ok(None);
+    }
+    let mut c = d.copy_dict()?;
+    c.dict_delete("P")?;
+    c.dict_delete("Popup")?;
+    match subtype.as_slice() {
+        b"Link" => {
+            // Sprungziele zeigen auf Seiten des Quelldokuments -> verwerfen,
+            // Web-Links behalten
+            if c.get_dict("Dest")?.is_some() {
+                return Ok(None);
+            }
+            if let Some(act) = c.get_dict("A")? {
+                let s = act.get_dict("S")?.and_then(|s| s.as_name().ok()).unwrap_or_default();
+                if s != b"URI" {
+                    return Ok(None);
+                }
+            }
+        }
+        b"Widget" => {
+            // Feld aus dem Formularbaum lösen, geerbte Werte direkt übernehmen
+            for key in ["FT", "T", "V", "DV", "Ff", "Opt", "DA", "Q", "MaxLen"] {
+                if c.get_dict(key)?.is_none() {
+                    if let Some(v) = d.get_dict_inheritable(key)? {
+                        c.dict_put(key, v)?;
+                    }
+                }
+            }
+            c.dict_delete("Parent")?;
+        }
+        _ => {}
+    }
+    Ok(Some(c))
 }
 
 fn checkbox_on_state(a: &PdfAnnotation) -> Option<String> {
@@ -1091,13 +1211,19 @@ mod tests {
         let i = t.edit(Edit::InsertBlank { at: 1, w: 300., h: 400. });
         assert_eq!(i.pages.len(), 8);
         assert_eq!((i.pages[1].w, i.pages[1].h), (300., 400.));
-        let i = t.edit(Edit::MovePage { from: 1, to: 7 });
+        let i = t.edit(Edit::MovePages { pages: vec![1], to: 8 });
         assert_eq!((i.pages[7].w, i.pages[7].h), (300., 400.));
+        // Seiten 0 und 2 hinter Seite 4 verschieben: Größen markieren Reihenfolge
+        let before: Vec<(f32, f32)> = i.pages.iter().map(|p| (p.w, p.h)).collect();
+        let i2 = t.edit(Edit::MovePages { pages: vec![0, 2], to: 5 });
+        let after: Vec<(f32, f32)> = i2.pages.iter().map(|p| (p.w, p.h)).collect();
+        let expect: Vec<(f32, f32)> = [1, 3, 4, 0, 2, 5, 6, 7].iter().map(|&k| before[k]).collect();
+        assert_eq!(after, expect);
         let i = t.edit(Edit::DuplicatePage { page: 2 });
         assert_eq!(i.pages.len(), 9);
         let i = t.edit(Edit::DeletePages { pages: vec![7, 8, 3] });
         assert_eq!(i.pages.len(), 6);
-        let i = t.edit(Edit::InsertPdf { at: 6, path: SAMPLE.into() });
+        let i = t.edit(Edit::InsertPdf { at: 6, path: SAMPLE.into(), temp: false });
         assert_eq!(i.pages.len(), 13);
         // alle Seiten löschen ist verboten
         t.tx.send(Cmd::Edit(Edit::DeletePages { pages: (0..13).collect() })).unwrap();
@@ -1118,6 +1244,28 @@ mod tests {
         }
         let (_, ei) = T::open(out.to_str().unwrap());
         assert_eq!(ei.pages.len(), 2);
+
+        // Annotationen müssen beim Export mitkommen
+        let p2 = tmp("annot-export.pdf");
+        let (t3, _) = T::open(p2.to_str().unwrap());
+        t3.edit(Edit::AddShape { page: 0, kind: Shape::Rect, a: Point { x: 50., y: 50. }, b: Point { x: 150., y: 90. }, color: Rgb(1., 0., 0.), fill: None, width: 2. });
+        let out2 = p2.with_file_name("annot-export-out.pdf");
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        t3.tx.send(Cmd::ExportSync { pages: vec![0], path: out2.clone(), reply: rtx }).unwrap();
+        assert!(rrx.recv().unwrap());
+        let (t4, _) = T::open(out2.to_str().unwrap());
+        assert_eq!(t4.meta(0).annots.len(), 1, "Annotation beim Export verloren");
+        // … und beim Einfügen in ein anderes Dokument
+        let n = t.edit(Edit::InsertPdf { at: 0, path: out2.clone(), temp: true }).pages.len();
+        assert_eq!(t.meta(0).annots.len(), 1, "Annotation beim Einfügen verloren");
+        assert!(!out2.exists(), "Temp-Datei nicht gelöscht");
+        // Formularfelder bleiben beim Einfügen bedienbar
+        let i = t.edit(Edit::InsertPdf { at: n, path: SAMPLE.into(), temp: false });
+        let form_page = i.pages.len() - 3;
+        let m = t.meta(form_page);
+        let tf = m.widgets.iter().find(|w| w.kind == WidgetType::Text).expect("Textfeld fehlt").clone();
+        t.edit(Edit::SetField { page: form_page, xref: tf.xref, value: "Kopie".into() });
+        assert_eq!(t.meta(form_page).widgets.iter().find(|w| w.xref == tf.xref).unwrap().value, "Kopie");
     }
 
     #[test]
@@ -1208,6 +1356,10 @@ mod tests {
         t.save(&p, SaveOpts::default());
         let doc = PdfDocument::open(p.to_str().unwrap()).unwrap();
         assert!(!doc.load_pdf_page(0).unwrap().images().unwrap().is_empty());
+        // Position in Seitenkoordinaten (oben links) muss stimmen
+        let tp = doc.load_page(0).unwrap().to_text_page(TextPageFlags::PRESERVE_IMAGES).unwrap();
+        let b = tp.blocks().find(|b| b.r#type() == mupdf::text_page::TextBlockType::Image).expect("Bildblock").bounds();
+        assert!((b.x0 - 100.).abs() < 1. && (b.y0 - 100.).abs() < 1. && (b.y1 - 160.).abs() < 1., "{b:?}");
     }
 }
 
@@ -1223,7 +1375,7 @@ mod bench {
         let src = PdfDocument::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sample.pdf")).unwrap();
         let mut doc = PdfDocument::new();
         for _ in 0..143 {
-            doc.insert_pdf(&src, InsertPdfOptions::default()).unwrap();
+            doc.insert_pdf(&src, mupdf::pdf::InsertPdfOptions::default()).unwrap();
         }
         doc.save(&out).unwrap();
         let t = std::time::Instant::now();

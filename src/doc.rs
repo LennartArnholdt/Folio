@@ -60,6 +60,10 @@ pub struct Tools {
     pub width: Cell<f32>,
     pub font_size: Cell<f32>,
     pub image: RefCell<Option<PathBuf>>,
+    /// Pixelgröße des gewählten Bildes (für Klick-Platzierung)
+    pub image_size: Cell<Option<(f32, f32)>>,
+    /// Bild nur einmal platzieren (Strg+V), danach zurück zur Auswahl
+    pub image_once: Cell<bool>,
     pub dark_pages: Cell<bool>,
 }
 
@@ -71,6 +75,8 @@ impl Default for Tools {
             width: Cell::new(2.0),
             font_size: Cell::new(12.0),
             image: RefCell::new(None),
+            image_size: Cell::new(None),
+            image_once: Cell::new(false),
             dark_pages: Cell::new(false),
         }
     }
@@ -181,10 +187,33 @@ struct State {
     current: usize,
     /// Scroll-Ziel, das nach dem nächsten Layout angewendet wird
     pending_scroll: Option<(usize, f64)>,
+    /// Layout muss neu berechnet werden (Dokument/Zoom-Modus geändert)
+    layout_dirty: bool,
 }
 
 
+thread_local! {
+    /// Alle offenen Dokumente, damit Seiten zwischen Tabs gezogen werden können
+    static DOCS: RefCell<HashMap<u64, std::rc::Weak<Doc>>> = RefCell::new(HashMap::new());
+    static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+const DRAG_PREFIX: &str = "folio-pages:";
+
+/// Drag-Inhalt: "folio-pages:<dok-id>:<seite>,<seite>,…"
+fn encode_drag(id: u64, pages: &[usize]) -> String {
+    let ps: Vec<String> = pages.iter().map(|p| p.to_string()).collect();
+    format!("{DRAG_PREFIX}{id}:{}", ps.join(","))
+}
+
+fn decode_drag(s: &str) -> Option<(u64, Vec<usize>)> {
+    let (id, ps) = s.strip_prefix(DRAG_PREFIX)?.split_once(':')?;
+    let pages = ps.split(',').filter_map(|p| p.parse().ok()).collect::<Vec<usize>>();
+    Some((id.parse().ok()?, pages))
+}
+
 pub struct Doc {
+    pub id: u64,
     pub root: adw::OverlaySplitView,
     pub canvas: PageCanvas,
     pub scroller: gtk::ScrolledWindow,
@@ -283,7 +312,13 @@ impl Doc {
             .show_sidebar(true)
             .build();
 
+        let id = NEXT_ID.with(|n| {
+            let v = n.get();
+            n.set(v + 1);
+            v
+        });
         let doc = Rc::new(Doc {
+            id,
             root,
             canvas,
             scroller,
@@ -307,6 +342,7 @@ impl Doc {
             on_saved: RefCell::new(None),
             on_search: RefCell::new(None),
         });
+        DOCS.with(|m| m.borrow_mut().insert(id, Rc::downgrade(&doc)));
         doc.setup_canvas();
         doc.setup_thumbs();
         doc.setup_outline();
@@ -325,6 +361,43 @@ impl Doc {
     pub fn open(&self, path: PathBuf, password: Option<String>) {
         *self.path.borrow_mut() = Some(path.clone());
         self.send(Cmd::Open { path, password });
+    }
+
+    /// Seiten aus einem Drag ablegen: im selben Dokument verschieben, aus
+    /// einem anderen Tab kopieren. `at` = Einfügeposition.
+    pub fn drop_pages(&self, s: &str, at: usize) -> bool {
+        let Some((src_id, pages)) = decode_drag(s) else { return false };
+        if pages.is_empty() {
+            return false;
+        }
+        if src_id == self.id {
+            let mut sorted = pages.clone();
+            sorted.sort_unstable();
+            let contiguous = sorted.windows(2).all(|w| w[1] == w[0] + 1);
+            // an dieselbe Stelle abgelegt -> nichts zu tun
+            if contiguous && at >= sorted[0] && at <= sorted[sorted.len() - 1] + 1 {
+                return true;
+            }
+            self.thumb_sel.unselect_all();
+            self.edit(Edit::MovePages { pages, to: at });
+            return true;
+        }
+        let Some(src) = DOCS.with(|m| m.borrow().get(&src_id).and_then(|w| w.upgrade())) else {
+            return false;
+        };
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = glib::user_runtime_dir().join(format!("folio-drag-{}-{n}.pdf", std::process::id()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        src.send(Cmd::ExportSync { pages: pages.clone(), path: path.clone(), reply: tx });
+        if rx.recv_timeout(std::time::Duration::from_secs(15)) != Ok(true) {
+            self.toast("Seiten konnten nicht übernommen werden");
+            return false;
+        }
+        self.edit(Edit::InsertPdf { at, path, temp: true });
+        let what = if pages.len() == 1 { "1 Seite".to_string() } else { format!("{} Seiten", pages.len()) };
+        self.toast(&format!("{what} aus „{}“ eingefügt", src.file_name()));
+        true
     }
 
     pub fn send(&self, c: Cmd) {
@@ -583,6 +656,7 @@ impl Doc {
             }
         }
         st.info = Some(info);
+        st.layout_dirty = true;
         if st.current >= n {
             st.current = n.saturating_sub(1);
         }
@@ -650,9 +724,18 @@ impl Doc {
         let mut st = self.st.borrow_mut();
         let old_view = st.view;
         st.view = (w as f64, h as f64);
+        let size_changed = old_view != st.view;
+        // GTK alloziert auch ohne Größenänderung neu (z. B. wenn sich die
+        // Seitenzahl in der Kopfleiste ändert). Dann nichts anfassen, sonst
+        // springt die Scrollposition beim Scrollen -> Flackern.
+        if !size_changed && st.pending_scroll.is_none() && !st.layout_dirty && !st.layout.is_empty() {
+            return;
+        }
         // Position relativ zur aktuellen Seite merken, damit Größenänderungen
         // (z. B. Seitenleiste ein/aus) nicht springen
         let anchor = if st.pending_scroll.is_none() && old_view.0 > 0.0 { self.anchor(&st) } else { None };
+        let explicit = st.pending_scroll.is_some();
+        st.layout_dirty = false;
         let old_zoom = st.zoom;
         self.relayout(&mut st);
         if (st.zoom - old_zoom).abs() > 1e-6 {
@@ -663,7 +746,9 @@ impl Doc {
         }
         let target = st.pending_scroll.take().or(anchor);
         let (cw, ch) = st.content;
-        let target_v = target.and_then(|(p, frac)| st.layout.get(p).map(|r| r.y + frac * r.h - if frac == 0.0 { MARGIN / 2.0 } else { 0.0 }));
+        // Sprung zu einer Seite: etwas Rand darüber lassen; Anker: exakt
+        let pad = if explicit { MARGIN / 2.0 } else { 0.0 };
+        let target_v = target.and_then(|(p, frac)| st.layout.get(p).map(|r| r.y + frac * r.h - pad));
         drop(st);
         if let Some(h_adj) = self.canvas.hadj() {
             let v = h_adj.value().min((cw - w as f64).max(0.0));
@@ -680,13 +765,13 @@ impl Doc {
         let v = self.canvas.vadj()?.value();
         let i = st.layout.iter().position(|r| r.y + r.h + GAP > v)?;
         let r = st.layout[i];
-        Some((i, ((v - r.y) / r.h).max(0.0)))
+        Some((i, (v - r.y) / r.h))
     }
 
     pub fn set_fit(&self, fit: Fit) {
         let mut st = self.st.borrow_mut();
         st.fit = Some(fit);
-        st.pending_scroll = self.anchor(&st);
+        st.layout_dirty = true;
         drop(st);
         self.canvas.queue_allocate();
         self.notify();
@@ -1235,6 +1320,11 @@ impl Doc {
                 }
                 gdk::Key::Escape => {
                     d.clear_selection();
+                    // Zeichen-/Platzier-Modus verlassen
+                    if d.tools.tool.get() != Tool::Select {
+                        d.tools.image_once.set(false);
+                        let _ = d.canvas.activate_action("win.tool", Some(&"select".to_variant()));
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Page_Down | gdk::Key::space if mods.is_empty() && d.st.borrow().fit == Some(Fit::Page) => {
@@ -1431,12 +1521,11 @@ impl Doc {
                     Tool::Image => {
                         let path = self.tools.image.borrow().clone();
                         if let Some(path) = path {
-                            let r = if tiny {
-                                Rect { x0: a.x, y0: a.y, x1: a.x + 150.0, y1: a.y + 60.0 }
-                            } else {
-                                r
-                            };
+                            let r = if tiny { self.natural_image_rect(page, a) } else { r };
                             self.edit(Edit::AddImage { page, rect: r, path });
+                            if self.tools.image_once.replace(false) {
+                                let _ = self.canvas.activate_action("win.tool", Some(&"select".to_variant()));
+                            }
                         }
                     }
                     _ => {}
@@ -1445,6 +1534,28 @@ impl Doc {
             _ => {}
         }
         self.canvas.queue_draw();
+    }
+
+    /// Bild per Klick platzieren: natürliche Größe (96 dpi), höchstens 60 %
+    /// der Seitenbreite, zentriert auf den Klickpunkt, innerhalb der Seite
+    fn natural_image_rect(&self, page: usize, at: Point) -> Rect {
+        let (iw, ih) = self.tools.image_size.get().unwrap_or((200.0, 80.0));
+        let st = self.st.borrow();
+        let ps = st.info.as_ref().unwrap().pages[page];
+        let mut w = iw * 0.75;
+        let mut h = ih * 0.75;
+        let maxw = ps.w * 0.6;
+        if w > maxw {
+            h *= maxw / w;
+            w = maxw;
+        }
+        if h > ps.h * 0.8 {
+            w *= ps.h * 0.8 / h;
+            h = ps.h * 0.8;
+        }
+        let x0 = (at.x - w / 2.0).clamp(ps.x0, ps.x0 + ps.w - w);
+        let y0 = (at.y - h / 2.0).clamp(ps.y0, ps.y0 + ps.h - h);
+        Rect { x0, y0, x1: x0 + w, y1: y0 + h }
     }
 
     /// Einfacher Klick mit dem Auswahlwerkzeug
@@ -1920,17 +2031,25 @@ impl Doc {
                 }
             }
         });
-        // Ziehen & Ablegen zum Umsortieren
+        // Ziehen & Ablegen: umsortieren und zwischen Dokumenten kopieren
         let w = Rc::downgrade(self);
         f.connect_setup(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let Some(child) = item.child() else { return };
             let src = gtk::DragSource::new();
-            src.set_actions(gdk::DragAction::MOVE);
+            src.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
             let c2 = child.clone();
+            let w1 = w.clone();
             src.connect_prepare(move |_, _, _| {
+                let d = w1.upgrade()?;
                 let pos: u32 = c2.widget_name().parse().ok()?;
-                Some(gdk::ContentProvider::for_value(&pos.to_value()))
+                // gezogene Seite gehört zur Auswahl -> ganze Auswahl ziehen
+                let pages: Vec<usize> = if d.thumb_sel.is_selected(pos) {
+                    d.target_pages()
+                } else {
+                    vec![pos as usize]
+                };
+                Some(gdk::ContentProvider::for_value(&encode_drag(d.id, &pages).to_value()))
             });
             let c3 = child.clone();
             src.connect_drag_begin(move |s, _| {
@@ -1938,26 +2057,37 @@ impl Doc {
                 s.set_icon(Some(&paintable), 20, 20);
             });
             child.add_controller(src);
-            let tgt = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
+            let tgt = gtk::DropTarget::new(String::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
             let c4 = child.clone();
             let w2 = w.clone();
             tgt.connect_drop(move |_, v, _, y| {
-                let Some(d) = w2.upgrade() else { return false };
-                let (Ok(from), Ok(to)) = (v.get::<u32>(), c4.widget_name().parse::<u32>()) else { return false };
+                let (Some(d), Ok(s), Ok(to)) = (w2.upgrade(), v.get::<String>(), c4.widget_name().parse::<usize>()) else {
+                    return false;
+                };
                 // untere Hälfte = hinter die Zielseite
-                let after = y > c4.height() as f64 / 2.0;
-                let mut to = to as usize + after as usize;
-                if (from as usize) < to {
-                    to -= 1;
-                }
-                if from as usize != to {
-                    d.edit(Edit::MovePage { from: from as usize, to });
-                }
-                true
+                let at = to + (y > c4.height() as f64 / 2.0) as usize;
+                d.drop_pages(&s, at)
             });
             child.add_controller(tgt);
         });
         self.thumb_list.set_factory(Some(&f));
+
+        // Ablegen auf freie Fläche der Seitenleiste = ans Ende
+        let tgt = gtk::DropTarget::new(String::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
+        let w = Rc::downgrade(self);
+        tgt.connect_drop(move |_, v, _, _| {
+            let (Some(d), Ok(s)) = (w.upgrade(), v.get::<String>()) else { return false };
+            d.drop_pages(&s, d.page_count())
+        });
+        self.thumb_list.add_controller(tgt);
+        // Ablegen auf die Hauptansicht = hinter die aktuelle Seite
+        let tgt = gtk::DropTarget::new(String::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE);
+        let w = Rc::downgrade(self);
+        tgt.connect_drop(move |_, v, _, _| {
+            let (Some(d), Ok(s)) = (w.upgrade(), v.get::<String>()) else { return false };
+            d.drop_pages(&s, d.current_page() + 1)
+        });
+        self.canvas.add_controller(tgt);
 
         // Klick auf Miniatur springt zur Seite
         let w = Rc::downgrade(self);

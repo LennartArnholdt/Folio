@@ -52,6 +52,7 @@ fn main() -> glib::ExitCode {
             ("win.undo", &["<Ctrl>z"]),
             ("win.redo", &["<Ctrl><Shift>z", "<Ctrl>y"]),
             ("win.copy", &["<Ctrl>c"]),
+            ("win.paste", &["<Ctrl>v"]),
             ("win.find", &["<Ctrl>f"]),
             ("win.find-next", &["<Ctrl>g", "F3"]),
             ("win.find-prev", &["<Ctrl><Shift>g", "<Shift>F3"]),
