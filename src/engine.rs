@@ -62,6 +62,8 @@ pub enum Edit {
     ApplyRedactions,
     AddImage { page: usize, rect: Rect, path: PathBuf },
     DeleteAnnot { page: usize, idx: usize },
+    /// Striche einer Freihand-Annotation ersetzen (Radierer)
+    SetInkStrokes { page: usize, idx: usize, strokes: Vec<Vec<Point>> },
     /// Mehrere Annotationen in einem Schritt löschen (Radierer)
     DeleteAnnots { page: usize, idxs: Vec<usize> },
     MoveAnnot { page: usize, idx: usize, dx: f32, dy: f32 },
@@ -133,8 +135,12 @@ pub struct AnnotInfo {
     pub kind: PdfAnnotationType,
     pub rect: Rect,
     pub contents: String,
-    /// Striche einer Freihand-Annotation (Seitenkoordinaten), sonst leer
+    /// Striche einer sichtbaren Freihand-Annotation (Seitenkoordinaten),
+    /// sonst leer. Freihand wird nicht mitgerendert, sondern von der
+    /// Oberfläche als Overlay gezeichnet.
     pub ink: Vec<Vec<Point>>,
+    /// Farbe, Breite, Deckkraft der Freihand-Annotation
+    pub ink_style: (Rgb, f32, f32),
 }
 
 #[derive(Debug, Clone)]
@@ -450,7 +456,20 @@ impl Engine {
                 kind,
                 rect: a.bounds()?,
                 contents: a.contents().ok().flatten().unwrap_or("").to_string(),
-                ink: if kind == PdfAnnotationType::Ink { a.ink_list().unwrap_or_default() } else { Vec::new() },
+                ink: if kind == PdfAnnotationType::Ink && ink_visible(&a) { a.ink_list().unwrap_or_default() } else { Vec::new() },
+                ink_style: if kind == PdfAnnotationType::Ink {
+                    let c = match a.color().ok().flatten() {
+                        Some(mupdf::color::AnnotationColor::Rgb { red, green, blue }) => Rgb(red, green, blue),
+                        Some(mupdf::color::AnnotationColor::Gray(g)) => Rgb(g, g, g),
+                        Some(mupdf::color::AnnotationColor::Cmyk { cyan, magenta, yellow, key }) => {
+                            Rgb((1. - cyan) * (1. - key), (1. - magenta) * (1. - key), (1. - yellow) * (1. - key))
+                        }
+                        None => Rgb(0., 0., 0.),
+                    };
+                    (c, a.border_width().unwrap_or(1.0), a.opacity().unwrap_or(1.0))
+                } else {
+                    (Rgb(0., 0., 0.), 1.0, 1.0)
+                },
             });
         }
         for w in p.widgets() {
@@ -496,12 +515,28 @@ impl Engine {
 
     // ---------- Rendern ----------
 
-    fn render_bitmap(&self, page: usize, scale: f32, _thumb: bool) -> R<Bitmap> {
-        let p = self.doc()?.load_page(page as i32)?;
+    /// `hide_ink`: sichtbare Freihand-Annotationen weglassen (die Ansicht
+    /// zeichnet sie selbst, damit Schreiben/Radieren ohne Neurendern geht)
+    fn render_bitmap(&self, page: usize, scale: f32, hide_ink: bool) -> R<Bitmap> {
+        let p = self.doc()?.load_pdf_page(page as i32)?;
+        let mut hidden = Vec::new();
+        if hide_ink {
+            for mut a in p.annotations() {
+                if a.r#type()? == PdfAnnotationType::Ink && ink_visible(&a) {
+                    let f = a.flags()?;
+                    a.set_flags(mupdf::pdf::annotation::AnnotationFlags::from_bits_retain(f.bits() | mupdf::pdf::annotation::AnnotationFlags::IS_HIDDEN.bits()))?;
+                    hidden.push((a, f));
+                }
+            }
+        }
         let b = p.bounds()?;
         let mut m = Matrix::new_scale(scale, scale);
         m.pre_translate(-b.x0, -b.y0);
-        let pix = p.to_pixmap(&m, &Colorspace::device_rgb(), false, true)?;
+        let pix = p.to_pixmap(&m, &Colorspace::device_rgb(), false, true);
+        for (mut a, f) in hidden {
+            a.set_flags(f)?;
+        }
+        let pix = pix?;
         Ok(Bitmap {
             w: pix.width() as i32,
             h: pix.height() as i32,
@@ -517,7 +552,7 @@ impl Engine {
         if !job.thumb && (job.page < self.retain.0 || job.page > self.retain.1) {
             return;
         }
-        match self.render_bitmap(job.page, job.scale, job.thumb) {
+        match self.render_bitmap(job.page, job.scale, !job.thumb) {
             Ok(bmp) => self.send(Event::Rendered {
                 page: job.page,
                 scale: job.scale,
@@ -740,6 +775,13 @@ impl Engine {
                 let mut p = doc.load_pdf_page(page as i32)?;
                 let a = Self::annot_at(&p, idx)?;
                 p.delete_annotation(a)?;
+                Some(vec![page])
+            }
+            Edit::SetInkStrokes { page, idx, strokes } => {
+                let p = doc.load_pdf_page(page as i32)?;
+                let mut a = Self::annot_at(&p, idx)?;
+                a.set_ink_list(strokes)?;
+                a.update()?;
                 Some(vec![page])
             }
             Edit::DeleteAnnots { page, mut idxs } => {
@@ -1036,6 +1078,11 @@ fn clean_annot(a: &PdfObject) -> R<Option<PdfObject>> {
     Ok(Some(c))
 }
 
+fn ink_visible(a: &mupdf::pdf::PdfAnnotation) -> bool {
+    use mupdf::pdf::annotation::AnnotationFlags as F;
+    a.flags().is_ok_and(|f| !f.intersects(F::IS_HIDDEN | F::NO_VIEW | F::IS_INVISIBLE))
+}
+
 fn checkbox_on_state(a: &PdfAnnotation) -> Option<String> {
     let ap = a.object().get_dict("AP").ok()??;
     let n = ap.get_dict("N").ok()??;
@@ -1205,6 +1252,15 @@ mod tests {
         t.tx.send(Cmd::Undo).unwrap();
         t.changed();
         assert_eq!(t.meta(0).annots.len(), n + 1, "Radieren nicht in einem Schritt rückgängig");
+        // einzelnen Strich aus einer Annotation entfernen
+        t.edit(Edit::AddInk { page: 0, strokes: vec![vec![pt(10., 10.), pt(20., 20.)], vec![pt(30., 30.), pt(40., 40.)]], color: Rgb(0., 0., 0.), width: 1., opacity: 1. });
+        let two = t.meta(0).annots.iter().rfind(|a| a.kind == PdfAnnotationType::Ink).unwrap().clone();
+        assert_eq!(two.ink.len(), 2);
+        t.edit(Edit::SetInkStrokes { page: 0, idx: two.idx, strokes: vec![two.ink[1].clone()] });
+        let one = t.meta(0).annots.iter().find(|a| a.idx == two.idx).unwrap().clone();
+        assert_eq!(one.ink.len(), 1);
+        assert!((one.ink[0][0].x - 30.).abs() < 0.5, "{:?}", one.ink);
+        t.edit(Edit::DeleteAnnot { page: 0, idx: two.idx });
         let extra = t.meta(0).annots.iter().rfind(|a| a.kind == PdfAnnotationType::Ink).unwrap().idx;
         t.edit(Edit::DeleteAnnot { page: 0, idx: extra });
         let arrow = t.meta(0).annots.iter().find(|a| a.kind == PdfAnnotationType::Line).unwrap().idx;

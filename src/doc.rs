@@ -161,10 +161,38 @@ enum Drag {
     Text { page: usize, start: Point, cur: Point, moved: bool },
     Ink { page: usize, pts: Vec<Point>, color: Rgb },
     /// Radieren mit dem Stift: getroffene Freihand-Annotationen sammeln
-    Erase { page: usize, hits: Vec<usize>, phits: Vec<usize>, at: Point, version: u64 },
+    /// Radieren: was berührt wird, verschwindet sofort (lokal)
+    Erase { page: usize, at: Point, removed: Vec<(usize, Stroke)>, annots: Vec<(usize, usize, usize)> },
     Box { page: usize, a: Point, b: Point },
     Move { page: usize, idx: usize, start: Point, cur: Point },
     Pan { h: f64, v: f64 },
+}
+
+/// Freihand-Strich, der noch nicht im PDF ist
+#[derive(Clone)]
+struct Stroke {
+    id: u64,
+    page: usize,
+    pts: Vec<Point>,
+    color: Rgb,
+    width: f32,
+}
+
+/// Gespeicherte Freihand-Annotation zum Zeichnen
+struct InkAnnot {
+    idx: usize,
+    strokes: Vec<Vec<Point>>,
+    color: Rgb,
+    width: f32,
+    opacity: f32,
+}
+
+/// Lokaler Stift-Schritt (für Strg+Z vor der Übernahme)
+enum InkOp {
+    Add(u64),
+    /// entfernte wartende Striche (ursprüngliche Position) und radierte
+    /// gespeicherte Annotationen
+    Erase { removed: Vec<(usize, Stroke)>, annots: Vec<(usize, usize, usize)> },
 }
 
 #[derive(Default)]
@@ -173,10 +201,21 @@ struct State {
     version: u64,
     /// Gerade abgeschlossene Striche, bis die neu gerenderte Seite da ist
     /// (sonst verschwinden sie kurz): (Seite, Version davor, Punkte, Farbe, Breite)
-    ghosts: Vec<(usize, u64, Vec<Point>, Rgb, f32)>,
-    /// Striche, die noch nicht im PDF sind (werden nach einer Schreibpause
-    /// gesammelt übernommen): (Seite, Punkte, Farbe, Breite)
-    ink_pending: Vec<(usize, Vec<Point>, Rgb, f32)>,
+    ghosts: Vec<(u64, Stroke)>,
+    /// Striche, die noch nicht im PDF sind. Sie werden erst übernommen,
+    /// wenn gespeichert oder etwas anderes bearbeitet wird.
+    ink_pending: Vec<Stroke>,
+    /// Radierte, aber noch nicht gelöschte Freihand-Annotationen (Seite, Index)
+    /// (Seite, Annotation, Strich)
+    ink_erased: Vec<(usize, usize, usize)>,
+    /// Gelöschte Annotationen ausblenden, bis die neuen Seitendaten da sind:
+    /// (Seite, Version vor dem Löschen, Index)
+    ink_hidden: Vec<(usize, u64, usize)>,
+    /// Lokale Schritte für Strg+Z vor der Übernahme
+    ink_undo: Vec<InkOp>,
+    /// Freihand-Annotationen je Seite zum Zeichnen: (Version, Annotationen)
+    ink_cache: HashMap<usize, (u64, Vec<InkAnnot>)>,
+    ink_seq: u64,
     zoom: f64,
     fit: Option<Fit>,
     layout: Vec<PR>,
@@ -231,7 +270,6 @@ pub struct Doc {
     pub engine: Sender<Cmd>,
     pub tools: Rc<Tools>,
     st: RefCell<State>,
-    ink_timer: RefCell<Option<glib::SourceId>>,
     /// Taste, mit der der Stift gerade aufgesetzt ist (0 = keiner)
     pen_btn: Cell<u32>,
     drag: RefCell<Drag>,
@@ -340,7 +378,6 @@ impl Doc {
             tools,
             st: RefCell::new(State { zoom: 1.0, fit: Some(Fit::Width), version: 0, ..Default::default() }),
             drag: RefCell::new(Drag::None),
-            ink_timer: RefCell::new(None),
             pen_btn: Cell::new(0),
             thumb_list,
             thumb_model,
@@ -418,11 +455,8 @@ impl Doc {
     pub fn send(&self, c: Cmd) {
         match c {
             Cmd::Render { .. } | Cmd::Retain { .. } | Cmd::PageMeta { .. } | Cmd::PageText { .. } | Cmd::Search { .. } => {}
-            Cmd::Undo if !self.st.borrow().ink_pending.is_empty() => {
-                // noch nicht übernommenen Strich direkt zurücknehmen
-                self.st.borrow_mut().ink_pending.pop();
-                self.canvas.queue_draw();
-                self.notify();
+            Cmd::Undo if !self.st.borrow().ink_undo.is_empty() => {
+                self.undo_ink();
                 return;
             }
             _ => self.flush_ink(),
@@ -433,41 +467,82 @@ impl Doc {
     /// Wartende Striche als Freihand-Annotationen ins PDF übernehmen
     /// (gleiche Seite/Farbe/Breite = eine Annotation, ein Rückgängig-Schritt)
     pub fn flush_ink(&self) {
-        if let Some(id) = self.ink_timer.take() {
-            id.remove();
-        }
         let mut st = self.st.borrow_mut();
         let pending = std::mem::take(&mut st.ink_pending);
-        if pending.is_empty() {
+        let erased = std::mem::take(&mut st.ink_erased);
+        st.ink_undo.clear();
+        if pending.is_empty() && erased.is_empty() {
             return;
         }
         let v = st.version;
-        let mut groups: Vec<(usize, Rgb, f32, Vec<Vec<Point>>)> = Vec::new();
-        for (page, pts, c, w) in pending {
-            st.ghosts.push((page, v, pts.clone(), c, w));
-            match groups.iter_mut().find(|g| g.0 == page && g.1 == c && g.2 == w) {
-                Some(g) => g.3.push(pts),
-                None => groups.push((page, c, w, vec![pts])),
+        // Radierte Striche: Annotation kürzen oder ganz löschen. Erst kürzen,
+        // dann löschen (bestehende Indizes), dann Neues anhängen.
+        let mut targets: Vec<(usize, usize)> = erased.iter().map(|e| (e.0, e.1)).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let mut cmds = Vec::new();
+        let mut deletes: Vec<(usize, usize)> = Vec::new();
+        for (page, idx) in targets {
+            let Some(a) = st.ink_cache.get(&page).and_then(|c| c.1.iter().find(|a| a.idx == idx)) else { continue };
+            let rest: Vec<Vec<Point>> = a
+                .strokes
+                .iter()
+                .enumerate()
+                .filter(|(si, _)| !erased.contains(&(page, idx, *si)))
+                .map(|(_, s)| s.clone())
+                .collect();
+            let (color, width) = (a.color, a.width);
+            st.ink_hidden.push((page, v, idx));
+            if rest.is_empty() {
+                deletes.push((page, idx));
+            } else {
+                // Rest weiter anzeigen, bis die neuen Seitendaten da sind
+                for pts in &rest {
+                    st.ghosts.push((v, Stroke { id: 0, page, pts: pts.clone(), color, width }));
+                }
+                cmds.push(Edit::SetInkStrokes { page, idx, strokes: rest });
             }
         }
-        drop(st);
+        let mut pages: Vec<usize> = deletes.iter().map(|d| d.0).collect();
+        pages.dedup();
+        for page in pages {
+            let idxs = deletes.iter().filter(|d| d.0 == page).map(|d| d.1).collect();
+            cmds.push(Edit::DeleteAnnots { page, idxs });
+        }
+        let mut groups: Vec<(usize, Rgb, f32, Vec<Vec<Point>>)> = Vec::new();
+        for s in pending {
+            match groups.iter_mut().find(|g| g.0 == s.page && g.1 == s.color && g.2 == s.width) {
+                Some(g) => g.3.push(s.pts.clone()),
+                None => groups.push((s.page, s.color, s.width, vec![s.pts.clone()])),
+            }
+            st.ghosts.push((v, s));
+        }
         for (page, color, width, strokes) in groups {
-            let _ = self.engine.send(Cmd::Edit(Edit::AddInk { page, strokes, color, width, opacity: 1.0 }));
+            cmds.push(Edit::AddInk { page, strokes, color, width, opacity: 1.0 });
+        }
+        drop(st);
+        for e in cmds {
+            let _ = self.engine.send(Cmd::Edit(e));
         }
     }
 
-    fn schedule_ink_flush(self: &Rc<Self>) {
-        if let Some(id) = self.ink_timer.take() {
-            id.remove();
-        }
-        let w = Rc::downgrade(self);
-        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
-            if let Some(d) = w.upgrade() {
-                d.ink_timer.take();
-                d.flush_ink();
+    /// Letzten lokalen Stift-Schritt zurücknehmen
+    fn undo_ink(&self) {
+        let mut st = self.st.borrow_mut();
+        match st.ink_undo.pop() {
+            Some(InkOp::Add(id)) => st.ink_pending.retain(|s| s.id != id),
+            Some(InkOp::Erase { removed, annots }) => {
+                for (pos, s) in removed {
+                    let pos = pos.min(st.ink_pending.len());
+                    st.ink_pending.insert(pos, s);
+                }
+                st.ink_erased.retain(|e| !annots.contains(e));
             }
-        });
-        self.ink_timer.replace(Some(id));
+            None => {}
+        }
+        drop(st);
+        self.canvas.queue_draw();
+        self.notify();
     }
 
     pub fn edit(&self, e: Edit) {
@@ -519,11 +594,11 @@ impl Doc {
     }
     pub fn is_dirty(&self) -> bool {
         let st = self.st.borrow();
-        !st.ink_pending.is_empty() || st.info.as_ref().is_some_and(|i| i.dirty)
+        !st.ink_undo.is_empty() || st.info.as_ref().is_some_and(|i| i.dirty)
     }
     pub fn can_undo(&self) -> bool {
         let st = self.st.borrow();
-        !st.ink_pending.is_empty() || st.info.as_ref().is_some_and(|i| i.can_undo)
+        !st.ink_undo.is_empty() || st.info.as_ref().is_some_and(|i| i.can_undo)
     }
     pub fn can_redo(&self) -> bool {
         self.st.borrow().info.as_ref().is_some_and(|i| i.can_redo)
@@ -616,7 +691,6 @@ impl Doc {
                         st.pending.remove(&page);
                     }
                     st.tex.insert(page, Tex { scale, stale: false, t: tex });
-                    st.ghosts.retain(|g| !(g.0 == page && version > g.1));
                     drop(st);
                     self.canvas.queue_draw();
                 }
@@ -625,6 +699,16 @@ impl Doc {
                 let mut st = self.st.borrow_mut();
                 st.meta_pending.remove(&page);
                 if version == st.version {
+                    let inks = meta
+                        .annots
+                        .iter()
+                        .filter(|a| !a.ink.is_empty())
+                        .map(|a| InkAnnot { idx: a.idx, strokes: a.ink.clone(), color: a.ink_style.0, width: a.ink_style.1, opacity: a.ink_style.2 })
+                        .collect();
+                    st.ink_cache.insert(page, (version, inks));
+                    // jetzt im PDF bzw. gelöscht: Platzhalter aufräumen
+                    st.ghosts.retain(|g| !(g.1.page == page && version > g.0));
+                    st.ink_hidden.retain(|h| !(h.0 == page && version > h.1));
                     st.meta.insert(page, meta);
                 }
                 drop(st);
@@ -681,7 +765,10 @@ impl Doc {
                 self.toast(&format!("Seiten als „{name}“ exportiert"));
             }
             Event::Error(e) => {
-                self.st.borrow_mut().ghosts.clear();
+                let mut st = self.st.borrow_mut();
+                st.ghosts.clear();
+                st.ink_hidden.clear();
+                drop(st);
                 self.canvas.queue_draw();
                 self.toast(&e)
             }
@@ -709,6 +796,10 @@ impl Doc {
                 st.thumb_stale.extend(all);
                 st.meta.clear();
                 st.text.clear();
+                // Seitennummern können sich verschoben haben
+                st.ink_cache.clear();
+                st.ghosts.clear();
+                st.ink_hidden.clear();
                 st.sel = None;
                 st.annot_sel = None;
                 st.search.hits.clear();
@@ -1159,51 +1250,36 @@ impl Doc {
         let c = self.tools.color.get();
         let col = rgba(c.0, c.1, c.2, 1.0);
         let lw = (self.tools.width.get() as f64 * st.zoom).max(1.0) as f32;
-        let phits: &[usize] = match &*self.drag.borrow() {
-            Drag::Erase { phits, .. } => &phits.clone(),
-            _ => &[],
-        };
-        let pend = st.ink_pending.iter().enumerate().map(|(i, (p, pts, c, w))| {
-            let c = if phits.contains(&i) { Rgb(0.9, 0.1, 0.1) } else { *c };
-            (*p, pts, c, *w)
-        });
-        let ghosts = st.ghosts.iter().map(|(p, _, pts, c, w)| (*p, pts, *c, *w));
-        for (page, pts, c, w) in ghosts.chain(pend).collect::<Vec<_>>() {
-            let (page, c, w) = (&page, &c, &w);
-            let b = gsk::PathBuilder::new();
-            let (x, y) = self.page_to_view(&st, *page, pts[0]);
-            b.move_to(x as f32, y as f32);
-            for pt in &pts[1..] {
-                let (x, y) = self.page_to_view(&st, *page, *pt);
-                b.line_to(x as f32, y as f32);
+        // Freihand: gespeicherte, gerade übernommene und wartende Striche
+        let (vis_lo, vis_hi) = self.visible_range(&st).unwrap_or((1, 0));
+        let vis = |p: usize| p + 1 >= vis_lo && p <= vis_hi + 1;
+        for (&page, (v, annots)) in st.ink_cache.iter().filter(|(p, _)| vis(**p)) {
+            for a in annots {
+                if st.ink_hidden.iter().any(|h| h.0 == page && h.2 == a.idx && *v <= h.1) {
+                    continue;
+                }
+                if st.ink_erased.iter().any(|e| e.0 == page && e.1 == a.idx) {
+                    let rest: Vec<Vec<Point>> = a
+                        .strokes
+                        .iter()
+                        .enumerate()
+                        .filter(|(si, _)| !st.ink_erased.contains(&(page, a.idx, *si)))
+                        .map(|(_, s)| s.clone())
+                        .collect();
+                    self.draw_ink(s, &st, page, &rest, a.color, a.width, a.opacity);
+                } else {
+                    self.draw_ink(s, &st, page, &a.strokes, a.color, a.width, a.opacity);
+                }
             }
-            let stroke = gsk::Stroke::new((*w as f64 * st.zoom).max(1.0) as f32);
-            stroke.set_line_cap(gsk::LineCap::Round);
-            stroke.set_line_join(gsk::LineJoin::Round);
-            s.append_stroke(&b.to_path(), &stroke, &rgba(c.0, c.1, c.2, 1.0));
+        }
+        for g in st.ghosts.iter().map(|g| &g.1).chain(st.ink_pending.iter()) {
+            if vis(g.page) {
+                self.draw_ink(s, &st, g.page, std::slice::from_ref(&g.pts), g.color, g.width, 1.0);
+            }
         }
         match &*self.drag.borrow() {
-            Drag::Erase { page, hits, at, .. } => {
-                // vorgemerkte Striche rot hervorheben, Radierer als Kreis
-                let red = rgba(0.9, 0.1, 0.1, 0.55);
-                if let Some(m) = st.meta.get(page) {
-                    let b = gsk::PathBuilder::new();
-                    for a in m.annots.iter().filter(|a| hits.contains(&a.idx)) {
-                        for stroke in &a.ink {
-                            let Some(first) = stroke.first() else { continue };
-                            let (x, y) = self.page_to_view(&st, *page, *first);
-                            b.move_to(x as f32, y as f32);
-                            for p in &stroke[1..] {
-                                let (x, y) = self.page_to_view(&st, *page, *p);
-                                b.line_to(x as f32, y as f32);
-                            }
-                        }
-                    }
-                    let stroke = gsk::Stroke::new(lw.max(4.0) + 4.0);
-                    stroke.set_line_cap(gsk::LineCap::Round);
-                    stroke.set_line_join(gsk::LineJoin::Round);
-                    s.append_stroke(&b.to_path(), &stroke, &red);
-                }
+            Drag::Erase { page, at, .. } => {
+                // Radierer als Kreis
                 let (x, y) = self.page_to_view(&st, *page, *at);
                 let b = gsk::PathBuilder::new();
                 b.add_circle(&graphene::Point::new(x as f32, y as f32), 8.0);
@@ -1630,18 +1706,8 @@ impl Doc {
         }
         let Some((page, pt)) = self.view_to_page(&self.st.borrow(), x, y, None) else { return false };
         self.clear_selection();
-        if let Some(id) = self.ink_timer.take() {
-            id.remove();
-        }
-        let version = {
-            let mut st = self.st.borrow_mut();
-            if erase && !st.meta.contains_key(&page) && st.meta_pending.insert(page) {
-                let _ = self.engine.send(Cmd::PageMeta { page });
-            }
-            st.version
-        };
         *self.drag.borrow_mut() = if erase {
-            Drag::Erase { page, hits: Vec::new(), phits: Vec::new(), at: pt, version }
+            Drag::Erase { page, at: pt, removed: Vec::new(), annots: Vec::new() }
         } else {
             Drag::Ink { page, pts: vec![pt], color: self.tools.color.for_tool(Tool::Pen) }
         };
@@ -1658,41 +1724,86 @@ impl Doc {
         (8.0 / self.zoom()) as f32
     }
 
-    /// Freihand-Annotationen unter dem Radierer vormerken
+    /// Alles unter dem Radierer sofort entfernen (lokal, bis zur Übernahme)
     fn erase_at(&self, pt: Point) {
         let r = self.eraser_radius();
-        let st = self.st.borrow();
+        let mut st = self.st.borrow_mut();
         let mut drag = self.drag.borrow_mut();
-        let Drag::Erase { page, hits, phits, at, .. } = &mut *drag else { return };
+        let Drag::Erase { page, at, removed, annots } = &mut *drag else { return };
+        let page = *page;
         let prev = *at;
         *at = pt;
         let touches = |s: &[Point]| {
             s.windows(2).any(|w| seg_dist(prev, pt, w[0], w[1]) <= r) || s.len() == 1 && seg_dist(prev, pt, s[0], s[0]) <= r
         };
-        for (i, (p, pts, _, _)) in st.ink_pending.iter().enumerate() {
-            if *p == *page && !phits.contains(&i) && touches(pts) {
-                phits.push(i);
+        let mut i = 0;
+        while i < st.ink_pending.len() {
+            let s = &st.ink_pending[i];
+            if s.page == page && touches(&s.pts) {
+                let s = st.ink_pending.remove(i);
+                removed.push((i, s));
+            } else {
+                i += 1;
             }
         }
-        let Some(m) = st.meta.get(page) else { return };
-        for a in &m.annots {
-            if a.ink.is_empty() || hits.contains(&a.idx) || !in_rect(&a.rect, pt, r + 20.0) && !in_rect(&a.rect, prev, r + 20.0) {
-                continue;
+        // gespeicherte Striche nur, wenn die Seitendaten aktuell sind
+        let version = st.version;
+        let mut hits = Vec::new();
+        if let Some((v, list)) = st.ink_cache.get(&page)
+            && *v == version {
+                for a in list {
+                    for (si, s) in a.strokes.iter().enumerate() {
+                        let key = (page, a.idx, si);
+                        if !st.ink_erased.contains(&key) && touches(s) {
+                            hits.push(key);
+                        }
+                    }
+                }
             }
-            if a.ink.iter().any(|s| touches(s)) {
-                hits.push(a.idx);
+        for key in hits {
+            st.ink_erased.push(key);
+            annots.push(key);
+        }
+    }
+
+    fn draw_ink(&self, s: &gtk::Snapshot, st: &State, page: usize, strokes: &[Vec<Point>], c: Rgb, w: f32, alpha: f32) {
+        let b = gsk::PathBuilder::new();
+        for pts in strokes {
+            let Some(first) = pts.first() else { continue };
+            let (x, y) = self.page_to_view(st, page, *first);
+            b.move_to(x as f32, y as f32);
+            if pts.len() == 1 {
+                b.line_to(x as f32 + 0.1, y as f32);
+            }
+            for pt in &pts[1..] {
+                let (x, y) = self.page_to_view(st, page, *pt);
+                b.line_to(x as f32, y as f32);
             }
         }
+        let stroke = gsk::Stroke::new((w as f64 * st.zoom).max(1.0) as f32);
+        stroke.set_line_cap(gsk::LineCap::Round);
+        stroke.set_line_join(gsk::LineJoin::Round);
+        s.append_stroke(&b.to_path(), &stroke, &rgba(c.0, c.1, c.2, alpha));
     }
 
     /// Simulierte Zieh-Geste (für automatisierte Tests): "x,y>x,y[>x,y…]"
     pub fn simulate(self: &Rc<Self>, spec: &str) {
+        // Präfix "pen:" / "erase:" = Stift bzw. Stift mit gedrückter Taste
+        let (mode, spec) = match spec.split_once(':') {
+            Some((m, rest)) => (m, rest),
+            None => ("", spec),
+        };
         let pts: Vec<(f64, f64)> = spec
             .split('>')
             .filter_map(|p| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))))
             .collect();
         let Some(&(x0, y0)) = pts.first() else { return };
-        if !self.press(x0, y0) {
+        let ok = match mode {
+            "pen" => self.press_pen(x0, y0, false),
+            "erase" => self.press_pen(x0, y0, true),
+            _ => self.press(x0, y0),
+        };
+        if !ok {
             return;
         }
         for &(x, y) in &pts[1..] {
@@ -1712,8 +1823,10 @@ impl Doc {
             Drag::Text { page, .. } | Drag::Ink { page, .. } | Drag::Box { page, .. } | Drag::Move { page, .. } | Drag::Erase { page, .. } => *page,
             _ => return,
         };
-        if matches!(*self.drag.borrow(), Drag::Erase { .. }) {
-            if let Some((_, pt)) = self.view_to_page(&self.st.borrow(), x, y, Some(page)) {
+        let erasing = matches!(*self.drag.borrow(), Drag::Erase { .. });
+        if erasing {
+            let hit = self.view_to_page(&self.st.borrow(), x, y, Some(page));
+            if let Some((_, pt)) = hit {
                 self.erase_at(pt);
                 self.canvas.queue_draw();
             }
@@ -1787,29 +1900,23 @@ impl Doc {
                     let p = pts[0];
                     pts.push(Point { x: p.x + 0.3, y: p.y });
                 }
-                // erst nach einer Schreibpause ins PDF: kein Neurendern
-                // zwischen den Strichen einer Unterschrift
-                self.st.borrow_mut().ink_pending.push((page, pts, color, self.tools.width.get()));
-                self.schedule_ink_flush();
+                // bleibt Overlay, bis gespeichert/anders bearbeitet wird
+                let mut st = self.st.borrow_mut();
+                st.ink_seq += 1;
+                let id = st.ink_seq;
+                st.ink_pending.push(Stroke { id, page, pts, color, width: self.tools.width.get() });
+                st.ink_undo.push(InkOp::Add(id));
+                drop(st);
                 self.canvas.queue_draw();
                 self.notify();
             }
-            Drag::Erase { page, hits, mut phits, version, .. } => {
+            Drag::Erase { mut removed, annots, .. } => {
                 self.canvas.set_cursor_from_name(None);
-                phits.sort_unstable();
-                {
-                    let mut st = self.st.borrow_mut();
-                    for i in phits.into_iter().rev() {
-                        if i < st.ink_pending.len() {
-                            st.ink_pending.remove(i);
-                        }
-                    }
-                }
-                let stale = self.st.borrow().version != version;
-                if !hits.is_empty() && !stale {
-                    self.edit(Edit::DeleteAnnots { page, idxs: hits });
-                } else if !self.st.borrow().ink_pending.is_empty() {
-                    self.schedule_ink_flush();
+                if !removed.is_empty() || !annots.is_empty() {
+                    // Positionen für Strg+Z in aufsteigender Reihenfolge
+                    // wiederherstellbar machen: rückwärts entfernt -> umdrehen
+                    removed.reverse();
+                    self.st.borrow_mut().ink_undo.push(InkOp::Erase { removed, annots });
                 }
                 self.canvas.queue_draw();
                 self.notify();
@@ -2584,6 +2691,13 @@ fn seg_dist(a: Point, b: Point, c: Point, d: Point) -> f32 {
         let l = vx * vx + vy * vy;
         let t = if l > 0.0 { (((p.x - a.x) * vx + (p.y - a.y) * vy) / l).clamp(0.0, 1.0) } else { 0.0 };
         (p.x - a.x - t * vx).hypot(p.y - a.y - t * vy)
+    }
+    // Strecken kreuzen sich?
+    let cross = |o: Point, p: Point, q: Point| (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+    let (d1, d2) = (cross(c, d, a), cross(c, d, b));
+    let (d3, d4) = (cross(a, b, c), cross(a, b, d));
+    if (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0) {
+        return 0.0;
     }
     pt_seg(a, c, d).min(pt_seg(b, c, d)).min(pt_seg(c, a, b)).min(pt_seg(d, a, b))
 }

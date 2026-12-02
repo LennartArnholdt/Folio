@@ -19,7 +19,9 @@ GTK 4 / libadwaita und [MuPDF](https://mupdf.com) als PDF-Engine.
 - Freihand, Rechteck, Ellipse, Linie, Pfeil (Farbe und Stärke einstellbar)
 - Grafiktablett/Stylus: im Auswahlmodus schreibt der Stift direkt (Farbe und
   Stärke des Freihand-Werkzeugs); mit gedrückter Stifttaste oder dem
-  Radierer-Ende werden berührte Freihand-Striche radiert (ein Rückgängig-Schritt)
+  Radierer-Ende verschwinden berührte Freihand-Striche sofort. Geschriebenes
+  und Radiertes bleibt ein Overlay (Strg+Z je Strich) und wird erst beim
+  Speichern oder der nächsten anderen Bearbeitung ins PDF übernommen.
 - Textfelder und Notizen; Annotationen verschieben, umfärben, kommentieren, löschen
 - Bilder / Unterschriften einfügen
 - Schwärzen: Inhalte werden wirklich aus der Datei entfernt
