@@ -1103,6 +1103,8 @@ impl Doc {
             Drag::Box { page, a, b } => {
                 let tool = self.tools.tool.get();
                 let (ax, ay) = self.page_to_view(&st, *page, *a);
+                // Bild: Vorschau mit festem Seitenverhältnis
+                let b = &if tool == Tool::Image { let r = self.aspect_rect(*a, *b); Point { x: if b.x < a.x { r.x0 } else { r.x1 }, y: if b.y < a.y { r.y0 } else { r.y1 } } } else { *b };
                 let (bx, by) = self.page_to_view(&st, *page, *b);
                 let gr = grect(ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs());
                 let pb = gsk::PathBuilder::new();
@@ -1521,7 +1523,7 @@ impl Doc {
                     Tool::Image => {
                         let path = self.tools.image.borrow().clone();
                         if let Some(path) = path {
-                            let r = if tiny { self.natural_image_rect(page, a) } else { r };
+                            let r = if tiny { self.natural_image_rect(page, a) } else { self.aspect_rect(a, b) };
                             self.edit(Edit::AddImage { page, rect: r, path });
                             if self.tools.image_once.replace(false) {
                                 let _ = self.canvas.activate_action("win.tool", Some(&"select".to_variant()));
@@ -1555,6 +1557,23 @@ impl Doc {
         }
         let x0 = (at.x - w / 2.0).clamp(ps.x0, ps.x0 + ps.w - w);
         let y0 = (at.y - h / 2.0).clamp(ps.y0, ps.y0 + ps.h - h);
+        Rect { x0, y0, x1: x0 + w, y1: y0 + h }
+    }
+
+    /// Aufgezogenes Rechteck auf das Seitenverhältnis des Bildes bringen:
+    /// Die größere Ausdehnung bestimmt die Größe, Startpunkt bleibt fest
+    fn aspect_rect(&self, a: Point, b: Point) -> Rect {
+        let (iw, ih) = self.tools.image_size.get().unwrap_or((1.0, 1.0));
+        let ratio = iw / ih.max(1.0);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let (mut w, mut h) = (dx.abs(), dy.abs());
+        if w / h.max(0.001) > ratio {
+            h = w / ratio;
+        } else {
+            w = h * ratio;
+        }
+        let x0 = if dx < 0.0 { a.x - w } else { a.x };
+        let y0 = if dy < 0.0 { a.y - h } else { a.y };
         Rect { x0, y0, x1: x0 + w, y1: y0 + h }
     }
 
