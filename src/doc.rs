@@ -72,7 +72,7 @@ impl Default for Tools {
         Tools {
             tool: Cell::new(Tool::Select),
             color: ToolColor::default(),
-            width: Cell::new(2.0),
+            width: Cell::new(1.0),
             font_size: Cell::new(12.0),
             image: RefCell::new(None),
             image_size: Cell::new(None),
@@ -99,7 +99,7 @@ impl ToolColor {
         match t {
             Tool::Highlight | Tool::Note | Tool::Select => Rgb(0.98, 0.83, 0.1),
             Tool::Underline => Rgb(0.2, 0.5, 0.95),
-            Tool::Text => Rgb(0.0, 0.0, 0.0),
+            Tool::Text | Tool::Pen => Rgb(0.0, 0.0, 0.0),
             _ => Rgb(0.88, 0.15, 0.15),
         }
     }
