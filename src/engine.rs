@@ -62,6 +62,8 @@ pub enum Edit {
     ApplyRedactions,
     AddImage { page: usize, rect: Rect, path: PathBuf },
     DeleteAnnot { page: usize, idx: usize },
+    /// Mehrere Annotationen in einem Schritt löschen (Radierer)
+    DeleteAnnots { page: usize, idxs: Vec<usize> },
     MoveAnnot { page: usize, idx: usize, dx: f32, dy: f32 },
     SetAnnotContents { page: usize, idx: usize, text: String },
     SetAnnotColor { page: usize, idx: usize, color: Rgb },
@@ -131,6 +133,8 @@ pub struct AnnotInfo {
     pub kind: PdfAnnotationType,
     pub rect: Rect,
     pub contents: String,
+    /// Striche einer Freihand-Annotation (Seitenkoordinaten), sonst leer
+    pub ink: Vec<Vec<Point>>,
 }
 
 #[derive(Debug, Clone)]
@@ -446,6 +450,7 @@ impl Engine {
                 kind,
                 rect: a.bounds()?,
                 contents: a.contents().ok().flatten().unwrap_or("").to_string(),
+                ink: if kind == PdfAnnotationType::Ink { a.ink_list().unwrap_or_default() } else { Vec::new() },
             });
         }
         for w in p.widgets() {
@@ -735,6 +740,17 @@ impl Engine {
                 let mut p = doc.load_pdf_page(page as i32)?;
                 let a = Self::annot_at(&p, idx)?;
                 p.delete_annotation(a)?;
+                Some(vec![page])
+            }
+            Edit::DeleteAnnots { page, mut idxs } => {
+                let mut p = doc.load_pdf_page(page as i32)?;
+                // von hinten löschen, damit die Indizes gültig bleiben
+                idxs.sort_unstable();
+                idxs.dedup();
+                for idx in idxs.into_iter().rev() {
+                    let a = Self::annot_at(&p, idx)?;
+                    p.delete_annotation(a)?;
+                }
                 Some(vec![page])
             }
             Edit::MoveAnnot { page, idx, dx, dy } => {
@@ -1175,6 +1191,22 @@ mod tests {
         assert!((moved.y0 - ink.rect.y0 - 20.).abs() < 0.5, "{moved:?} vs {:?}", ink.rect);
         t.edit(Edit::SetAnnotContents { page: 0, idx: ink.idx, text: "Kommentar".into() });
         assert_eq!(t.meta(0).annots.iter().find(|a| a.idx == ink.idx).unwrap().contents, "Kommentar");
+        let arrow = t.meta(0).annots.iter().find(|a| a.kind == PdfAnnotationType::Line).unwrap().idx;
+        // Freihand-Striche sind abrufbar und lassen sich gemeinsam radieren
+        let m = t.meta(0);
+        let ink = m.annots.iter().find(|a| a.kind == PdfAnnotationType::Ink).expect("Ink fehlt");
+        assert_eq!(ink.ink.len(), 1);
+        assert!((ink.ink[0][0].x - 110.).abs() < 0.5 && (ink.ink[0][0].y - 120.).abs() < 0.5, "{:?}", ink.ink);
+        let n = m.annots.len();
+        t.edit(Edit::AddInk { page: 0, strokes: vec![vec![pt(10., 10.), pt(20., 20.)]], color: Rgb(0., 0., 0.), width: 1., opacity: 1. });
+        let inks: Vec<usize> = t.meta(0).annots.iter().filter(|a| a.kind == PdfAnnotationType::Ink).map(|a| a.idx).collect();
+        t.edit(Edit::DeleteAnnots { page: 0, idxs: inks });
+        assert_eq!(t.meta(0).annots.len(), n - 1, "Radieren entfernt falsche Anzahl");
+        t.tx.send(Cmd::Undo).unwrap();
+        t.changed();
+        assert_eq!(t.meta(0).annots.len(), n + 1, "Radieren nicht in einem Schritt rückgängig");
+        let extra = t.meta(0).annots.iter().rfind(|a| a.kind == PdfAnnotationType::Ink).unwrap().idx;
+        t.edit(Edit::DeleteAnnot { page: 0, idx: extra });
         let arrow = t.meta(0).annots.iter().find(|a| a.kind == PdfAnnotationType::Line).unwrap().idx;
         let info = t.edit(Edit::DeleteAnnot { page: 0, idx: arrow });
         assert!(info.dirty);

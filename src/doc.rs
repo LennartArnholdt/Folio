@@ -104,7 +104,9 @@ impl ToolColor {
         }
     }
     pub fn get(&self) -> Rgb {
-        let t = self.tool.get();
+        self.for_tool(self.tool.get())
+    }
+    pub fn for_tool(&self, t: Tool) -> Rgb {
         self.map.borrow().get(&t).copied().unwrap_or_else(|| Self::default_for(t))
     }
     pub fn set(&self, c: Rgb) {
@@ -157,7 +159,9 @@ enum Drag {
     None,
     /// Klick/Ziehen im Auswahlwerkzeug, Entscheidung fällt beim Loslassen
     Text { page: usize, start: Point, cur: Point, moved: bool },
-    Ink { page: usize, pts: Vec<Point> },
+    Ink { page: usize, pts: Vec<Point>, color: Rgb },
+    /// Radieren mit dem Stift: getroffene Freihand-Annotationen sammeln
+    Erase { page: usize, hits: Vec<usize>, at: Point },
     Box { page: usize, a: Point, b: Point },
     Move { page: usize, idx: usize, start: Point, cur: Point },
     Pan { h: f64, v: f64 },
@@ -1087,7 +1091,34 @@ impl Doc {
         let col = rgba(c.0, c.1, c.2, 1.0);
         let lw = (self.tools.width.get() as f64 * st.zoom).max(1.0) as f32;
         match &*self.drag.borrow() {
-            Drag::Ink { page, pts } if pts.len() > 1 => {
+            Drag::Erase { page, hits, at } => {
+                // vorgemerkte Striche rot hervorheben, Radierer als Kreis
+                let red = rgba(0.9, 0.1, 0.1, 0.55);
+                if let Some(m) = st.meta.get(page) {
+                    let b = gsk::PathBuilder::new();
+                    for a in m.annots.iter().filter(|a| hits.contains(&a.idx)) {
+                        for stroke in &a.ink {
+                            let Some(first) = stroke.first() else { continue };
+                            let (x, y) = self.page_to_view(&st, *page, *first);
+                            b.move_to(x as f32, y as f32);
+                            for p in &stroke[1..] {
+                                let (x, y) = self.page_to_view(&st, *page, *p);
+                                b.line_to(x as f32, y as f32);
+                            }
+                        }
+                    }
+                    let stroke = gsk::Stroke::new(lw.max(4.0) + 4.0);
+                    stroke.set_line_cap(gsk::LineCap::Round);
+                    stroke.set_line_join(gsk::LineJoin::Round);
+                    s.append_stroke(&b.to_path(), &stroke, &red);
+                }
+                let (x, y) = self.page_to_view(&st, *page, *at);
+                let b = gsk::PathBuilder::new();
+                b.add_circle(&graphene::Point::new(x as f32, y as f32), 8.0);
+                s.append_stroke(&b.to_path(), &gsk::Stroke::new(1.5), &rgba(0.3, 0.3, 0.3, 0.9));
+            }
+            Drag::Ink { page, pts, color: c } if pts.len() > 1 => {
+                let col = rgba(c.0, c.1, c.2, 1.0);
                 let b = gsk::PathBuilder::new();
                 let (x, y) = self.page_to_view(&st, *page, pts[0]);
                 b.move_to(x as f32, y as f32);
@@ -1162,15 +1193,23 @@ impl Doc {
         });
 
         // Linke Maustaste: Werkzeug-abhängig
+        // Stift: Spitze schreibt, mit gedrückter Stifttaste (oder dem
+        // Radierer-Ende) wird radiert
         let drag = gtk::GestureDrag::new();
-        drag.set_button(gdk::BUTTON_PRIMARY);
+        drag.set_button(0);
         let w = Rc::downgrade(self);
         drag.connect_drag_begin(move |g, x, y| {
-            if let Some(d) = w.upgrade() {
+            let Some(d) = w.upgrade() else { return };
+            let ok = match pen_mode(g) {
+                PenMode::None if g.current_button() != gdk::BUTTON_PRIMARY => false,
+                PenMode::None => d.press(x, y),
+                PenMode::Write => d.press_pen(x, y, false),
+                PenMode::Erase => d.press_pen(x, y, true),
+            };
+            if ok {
                 d.canvas.grab_focus();
-                if !d.press(x, y) {
-                    g.set_state(gtk::EventSequenceState::Denied);
-                }
+            } else {
+                g.set_state(gtk::EventSequenceState::Denied);
             }
         });
         let w = Rc::downgrade(self);
@@ -1191,7 +1230,12 @@ impl Doc {
         let pan = gtk::GestureDrag::new();
         pan.set_button(gdk::BUTTON_MIDDLE);
         let w = Rc::downgrade(self);
-        pan.connect_drag_begin(move |_, _, _| {
+        pan.connect_drag_begin(move |g, _, _| {
+            // Stifttaste ist kein Verschieben
+            if is_pen(g) {
+                g.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
             if let Some(d) = w.upgrade() {
                 let (h, v) = d.scroll();
                 *d.drag.borrow_mut() = Drag::Pan { h, v };
@@ -1225,6 +1269,9 @@ impl Doc {
         let w = Rc::downgrade(self);
         click.connect_pressed(move |g, n, x, y| {
             let Some(d) = w.upgrade() else { return };
+            if is_pen(g) {
+                return;
+            }
             let btn = g.current_button();
             if btn == gdk::BUTTON_SECONDARY {
                 d.context_menu(x, y);
@@ -1387,7 +1434,7 @@ impl Doc {
                 Drag::Text { page, start: pt, cur: pt, moved: false }
             }
             Tool::Highlight | Tool::Underline | Tool::StrikeOut => Drag::Text { page, start: pt, cur: pt, moved: false },
-            Tool::Pen => Drag::Ink { page, pts: vec![pt] },
+            Tool::Pen => Drag::Ink { page, pts: vec![pt], color: self.tools.color.get() },
             Tool::Image if self.tools.image.borrow().is_none() => {
                 drop(st);
                 self.toast("Zuerst ein Bild auswählen (Bild-Werkzeug erneut anklicken)");
@@ -1401,6 +1448,56 @@ impl Doc {
         }
         *self.drag.borrow_mut() = new_drag;
         true
+    }
+
+    /// Stift auf der Seite: im Auswahlmodus direkt schreiben, sonst das
+    /// gewählte Werkzeug; mit Stifttaste radieren
+    fn press_pen(self: &Rc<Self>, x: f64, y: f64, erase: bool) -> bool {
+        let tool = self.tools.tool.get();
+        if !erase && tool != Tool::Select {
+            return self.press(x, y);
+        }
+        let Some((page, pt)) = self.view_to_page(&self.st.borrow(), x, y, None) else { return false };
+        self.clear_selection();
+        *self.drag.borrow_mut() = if erase {
+            Drag::Erase { page, hits: Vec::new(), at: pt }
+        } else {
+            Drag::Ink { page, pts: vec![pt], color: self.tools.color.for_tool(Tool::Pen) }
+        };
+        if erase {
+            self.erase_at(pt);
+            self.canvas.set_cursor_from_name(Some("crosshair"));
+        }
+        self.canvas.queue_draw();
+        true
+    }
+
+    /// Radius des Radierers in Seitenkoordinaten (≈ 8 px am Bildschirm)
+    fn eraser_radius(&self) -> f32 {
+        (8.0 / self.zoom()) as f32
+    }
+
+    /// Freihand-Annotationen unter dem Radierer vormerken
+    fn erase_at(&self, pt: Point) {
+        let r = self.eraser_radius();
+        let st = self.st.borrow();
+        let mut drag = self.drag.borrow_mut();
+        let Drag::Erase { page, hits, at } = &mut *drag else { return };
+        let prev = *at;
+        *at = pt;
+        let Some(m) = st.meta.get(page) else { return };
+        for a in &m.annots {
+            if a.ink.is_empty() || hits.contains(&a.idx) || !in_rect(&a.rect, pt, r + 20.0) && !in_rect(&a.rect, prev, r + 20.0) {
+                continue;
+            }
+            let hit = a.ink.iter().any(|s| {
+                s.windows(2).any(|w| seg_dist(prev, pt, w[0], w[1]) <= r)
+                    || s.len() == 1 && seg_dist(prev, pt, s[0], s[0]) <= r
+            });
+            if hit {
+                hits.push(a.idx);
+            }
+        }
     }
 
     /// Simulierte Zieh-Geste (für automatisierte Tests): "x,y>x,y[>x,y…]"
@@ -1427,9 +1524,16 @@ impl Doc {
 
     fn motion(&self, x: f64, y: f64) {
         let page = match &*self.drag.borrow() {
-            Drag::Text { page, .. } | Drag::Ink { page, .. } | Drag::Box { page, .. } | Drag::Move { page, .. } => *page,
+            Drag::Text { page, .. } | Drag::Ink { page, .. } | Drag::Box { page, .. } | Drag::Move { page, .. } | Drag::Erase { page, .. } => *page,
             _ => return,
         };
+        if matches!(*self.drag.borrow(), Drag::Erase { .. }) {
+            if let Some((_, pt)) = self.view_to_page(&self.st.borrow(), x, y, Some(page)) {
+                self.erase_at(pt);
+                self.canvas.queue_draw();
+            }
+            return;
+        }
         let Some((_, pt)) = self.view_to_page(&self.st.borrow(), x, y, Some(page)) else { return };
         match &mut *self.drag.borrow_mut() {
             Drag::Text { cur, moved, start, .. } => {
@@ -1492,10 +1596,20 @@ impl Doc {
                 }
                 self.notify();
             }
-            Drag::Ink { page, pts } => {
+            Drag::Ink { page, pts, color } => {
                 if pts.len() >= 2 {
                     self.edit(Edit::AddInk { page, strokes: vec![pts], color, width: self.tools.width.get(), opacity: 1.0 });
+                } else if let Some(&p) = pts.first() {
+                    // Punkt (z. B. i-Punkt bei der Unterschrift)
+                    self.edit(Edit::AddInk { page, strokes: vec![vec![p, Point { x: p.x + 0.3, y: p.y }]], color, width: self.tools.width.get(), opacity: 1.0 });
                 }
+            }
+            Drag::Erase { page, hits, .. } => {
+                self.canvas.set_cursor_from_name(None);
+                if !hits.is_empty() {
+                    self.edit(Edit::DeleteAnnots { page, idxs: hits });
+                }
+                self.canvas.queue_draw();
             }
             Drag::Move { page, idx, start, cur } => {
                 let (dx, dy) = (cur.x - start.x, cur.y - start.y);
@@ -2249,4 +2363,41 @@ fn line_quads(chars: &[TextChar], a: usize, b: usize) -> Vec<Quad> {
         }
     }
     out
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PenMode {
+    None,
+    Write,
+    Erase,
+}
+
+fn is_pen(g: &impl IsA<gtk::EventController>) -> bool {
+    g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Pen)
+        || g.current_event().and_then(|e| e.device_tool()).is_some()
+}
+
+/// Stift-Eingabe erkennen: Radierer-Ende oder gedrückte Stifttaste = radieren
+fn pen_mode(g: &gtk::GestureDrag) -> PenMode {
+    if !is_pen(g) {
+        return PenMode::None;
+    }
+    let eraser = g.current_event().and_then(|e| e.device_tool()).is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser);
+    let btn = g.current_button();
+    let barrel = g.current_event_state().intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK)
+        || btn == gdk::BUTTON_MIDDLE
+        || btn == gdk::BUTTON_SECONDARY;
+    if eraser || barrel { PenMode::Erase } else { PenMode::Write }
+}
+
+/// Abstand zwischen den Strecken a–b und c–d (ohne Schnitttest; reicht
+/// für den Radierer, da Bewegungsschritte kurz sind)
+fn seg_dist(a: Point, b: Point, c: Point, d: Point) -> f32 {
+    fn pt_seg(p: Point, a: Point, b: Point) -> f32 {
+        let (vx, vy) = (b.x - a.x, b.y - a.y);
+        let l = vx * vx + vy * vy;
+        let t = if l > 0.0 { (((p.x - a.x) * vx + (p.y - a.y) * vy) / l).clamp(0.0, 1.0) } else { 0.0 };
+        (p.x - a.x - t * vx).hypot(p.y - a.y - t * vy)
+    }
+    pt_seg(a, c, d).min(pt_seg(b, c, d)).min(pt_seg(c, a, b)).min(pt_seg(d, a, b))
 }

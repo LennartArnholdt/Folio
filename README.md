@@ -17,6 +17,9 @@ GTK 4 / libadwaita und [MuPDF](https://mupdf.com) als PDF-Engine.
 **Bearbeiten** (Stift-Knopf oder Strg+E)
 - Markieren, Unterstreichen, Durchstreichen, Wellenlinie
 - Freihand, Rechteck, Ellipse, Linie, Pfeil (Farbe und Stärke einstellbar)
+- Grafiktablett/Stylus: im Auswahlmodus schreibt der Stift direkt (Farbe und
+  Stärke des Freihand-Werkzeugs); mit gedrückter Stifttaste oder dem
+  Radierer-Ende werden berührte Freihand-Striche radiert (ein Rückgängig-Schritt)
 - Textfelder und Notizen; Annotationen verschieben, umfärben, kommentieren, löschen
 - Bilder / Unterschriften einfügen
 - Schwärzen: Inhalte werden wirklich aus der Datei entfernt
