@@ -161,7 +161,7 @@ enum Drag {
     Text { page: usize, start: Point, cur: Point, moved: bool },
     Ink { page: usize, pts: Vec<Point>, color: Rgb },
     /// Radieren mit dem Stift: getroffene Freihand-Annotationen sammeln
-    Erase { page: usize, hits: Vec<usize>, at: Point },
+    Erase { page: usize, hits: Vec<usize>, phits: Vec<usize>, at: Point, version: u64 },
     Box { page: usize, a: Point, b: Point },
     Move { page: usize, idx: usize, start: Point, cur: Point },
     Pan { h: f64, v: f64 },
@@ -174,6 +174,9 @@ struct State {
     /// Gerade abgeschlossene Striche, bis die neu gerenderte Seite da ist
     /// (sonst verschwinden sie kurz): (Seite, Version davor, Punkte, Farbe, Breite)
     ghosts: Vec<(usize, u64, Vec<Point>, Rgb, f32)>,
+    /// Striche, die noch nicht im PDF sind (werden nach einer Schreibpause
+    /// gesammelt übernommen): (Seite, Punkte, Farbe, Breite)
+    ink_pending: Vec<(usize, Vec<Point>, Rgb, f32)>,
     zoom: f64,
     fit: Option<Fit>,
     layout: Vec<PR>,
@@ -228,6 +231,9 @@ pub struct Doc {
     pub engine: Sender<Cmd>,
     pub tools: Rc<Tools>,
     st: RefCell<State>,
+    ink_timer: RefCell<Option<glib::SourceId>>,
+    /// Taste, mit der der Stift gerade aufgesetzt ist (0 = keiner)
+    pen_btn: Cell<u32>,
     drag: RefCell<Drag>,
     thumb_list: gtk::ListView,
     thumb_model: gtk::StringList,
@@ -334,6 +340,8 @@ impl Doc {
             tools,
             st: RefCell::new(State { zoom: 1.0, fit: Some(Fit::Width), version: 0, ..Default::default() }),
             drag: RefCell::new(Drag::None),
+            ink_timer: RefCell::new(None),
+            pen_btn: Cell::new(0),
             thumb_list,
             thumb_model,
             thumb_sel,
@@ -408,7 +416,58 @@ impl Doc {
     }
 
     pub fn send(&self, c: Cmd) {
+        match c {
+            Cmd::Render { .. } | Cmd::Retain { .. } | Cmd::PageMeta { .. } | Cmd::PageText { .. } | Cmd::Search { .. } => {}
+            Cmd::Undo if !self.st.borrow().ink_pending.is_empty() => {
+                // noch nicht übernommenen Strich direkt zurücknehmen
+                self.st.borrow_mut().ink_pending.pop();
+                self.canvas.queue_draw();
+                self.notify();
+                return;
+            }
+            _ => self.flush_ink(),
+        }
         let _ = self.engine.send(c);
+    }
+
+    /// Wartende Striche als Freihand-Annotationen ins PDF übernehmen
+    /// (gleiche Seite/Farbe/Breite = eine Annotation, ein Rückgängig-Schritt)
+    pub fn flush_ink(&self) {
+        if let Some(id) = self.ink_timer.take() {
+            id.remove();
+        }
+        let mut st = self.st.borrow_mut();
+        let pending = std::mem::take(&mut st.ink_pending);
+        if pending.is_empty() {
+            return;
+        }
+        let v = st.version;
+        let mut groups: Vec<(usize, Rgb, f32, Vec<Vec<Point>>)> = Vec::new();
+        for (page, pts, c, w) in pending {
+            st.ghosts.push((page, v, pts.clone(), c, w));
+            match groups.iter_mut().find(|g| g.0 == page && g.1 == c && g.2 == w) {
+                Some(g) => g.3.push(pts),
+                None => groups.push((page, c, w, vec![pts])),
+            }
+        }
+        drop(st);
+        for (page, color, width, strokes) in groups {
+            let _ = self.engine.send(Cmd::Edit(Edit::AddInk { page, strokes, color, width, opacity: 1.0 }));
+        }
+    }
+
+    fn schedule_ink_flush(self: &Rc<Self>) {
+        if let Some(id) = self.ink_timer.take() {
+            id.remove();
+        }
+        let w = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+            if let Some(d) = w.upgrade() {
+                d.ink_timer.take();
+                d.flush_ink();
+            }
+        });
+        self.ink_timer.replace(Some(id));
     }
 
     pub fn edit(&self, e: Edit) {
@@ -459,10 +518,12 @@ impl Doc {
         self.st.borrow().zoom
     }
     pub fn is_dirty(&self) -> bool {
-        self.st.borrow().info.as_ref().is_some_and(|i| i.dirty)
+        let st = self.st.borrow();
+        !st.ink_pending.is_empty() || st.info.as_ref().is_some_and(|i| i.dirty)
     }
     pub fn can_undo(&self) -> bool {
-        self.st.borrow().info.as_ref().is_some_and(|i| i.can_undo)
+        let st = self.st.borrow();
+        !st.ink_pending.is_empty() || st.info.as_ref().is_some_and(|i| i.can_undo)
     }
     pub fn can_redo(&self) -> bool {
         self.st.borrow().info.as_ref().is_some_and(|i| i.can_redo)
@@ -1098,7 +1159,17 @@ impl Doc {
         let c = self.tools.color.get();
         let col = rgba(c.0, c.1, c.2, 1.0);
         let lw = (self.tools.width.get() as f64 * st.zoom).max(1.0) as f32;
-        for (page, _, pts, c, w) in &st.ghosts {
+        let phits: &[usize] = match &*self.drag.borrow() {
+            Drag::Erase { phits, .. } => &phits.clone(),
+            _ => &[],
+        };
+        let pend = st.ink_pending.iter().enumerate().map(|(i, (p, pts, c, w))| {
+            let c = if phits.contains(&i) { Rgb(0.9, 0.1, 0.1) } else { *c };
+            (*p, pts, c, *w)
+        });
+        let ghosts = st.ghosts.iter().map(|(p, _, pts, c, w)| (*p, pts, *c, *w));
+        for (page, pts, c, w) in ghosts.chain(pend).collect::<Vec<_>>() {
+            let (page, c, w) = (&page, &c, &w);
             let b = gsk::PathBuilder::new();
             let (x, y) = self.page_to_view(&st, *page, pts[0]);
             b.move_to(x as f32, y as f32);
@@ -1112,7 +1183,7 @@ impl Doc {
             s.append_stroke(&b.to_path(), &stroke, &rgba(c.0, c.1, c.2, 1.0));
         }
         match &*self.drag.borrow() {
-            Drag::Erase { page, hits, at } => {
+            Drag::Erase { page, hits, at, .. } => {
                 // vorgemerkte Striche rot hervorheben, Radierer als Kreis
                 let red = rgba(0.9, 0.1, 0.1, 0.55);
                 if let Some(m) = st.meta.get(page) {
@@ -1221,12 +1292,8 @@ impl Doc {
         let w = Rc::downgrade(self);
         drag.connect_drag_begin(move |g, x, y| {
             let Some(d) = w.upgrade() else { return };
-            let ok = match pen_mode(g) {
-                PenMode::None if g.current_button() != gdk::BUTTON_PRIMARY => false,
-                PenMode::None => d.press(x, y),
-                PenMode::Write => d.press_pen(x, y, false),
-                PenMode::Erase => d.press_pen(x, y, true),
-            };
+            // Stift läuft über pen_event, hier nur Maus/Touch
+            let ok = !is_pen(g) && g.current_button() == gdk::BUTTON_PRIMARY && d.press(x, y);
             if ok {
                 d.canvas.grab_focus();
             } else {
@@ -1246,6 +1313,17 @@ impl Doc {
             }
         });
         self.canvas.add_controller(drag);
+
+        // Stift: eigene Behandlung von Aufsetzen/Bewegen/Abheben, damit die
+        // Stifttaste beim Schweben keine Geste startet
+        let legacy = gtk::EventControllerLegacy::new();
+        legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = Rc::downgrade(self);
+        legacy.connect_event(move |_, ev| match w.upgrade() {
+            Some(d) => d.pen_event(ev),
+            None => glib::Propagation::Proceed,
+        });
+        self.canvas.add_controller(legacy);
 
         // Mittlere Maustaste: Verschieben der Ansicht
         let pan = gtk::GestureDrag::new();
@@ -1471,6 +1549,78 @@ impl Doc {
         true
     }
 
+    /// Rohe Stift-Ereignisse. Spitze aufsetzen = Taste 1; ist dabei die
+    /// Stifttaste gedrückt (oder das Radierer-Ende in Benutzung), wird
+    /// radiert. Stifttaste allein (Schweben) wird ignoriert.
+    fn pen_event(self: &Rc<Self>, ev: &gdk::Event) -> glib::Propagation {
+        use glib::Propagation::{Proceed, Stop};
+        if !event_is_pen(ev) {
+            return Proceed;
+        }
+        let pos = |x: f64, y: f64| -> Option<(f64, f64)> {
+            let native = self.canvas.native()?;
+            let (sx, sy) = native.surface_transform();
+            let p = native.upcast_ref::<gtk::Widget>().compute_point(&self.canvas, &graphene::Point::new((x - sx) as f32, (y - sy) as f32))?;
+            Some((p.x() as f64, p.y() as f64))
+        };
+        let Some((x, y)) = ev.position().and_then(|(x, y)| pos(x, y)) else { return Proceed };
+        let btn = ev.downcast_ref::<gdk::ButtonEvent>().map(|b| b.button()).unwrap_or(0);
+        let state = ev.modifier_state();
+        match ev.event_type() {
+            gdk::EventType::ButtonPress => {
+                if self.pen_btn.get() != 0 {
+                    return Stop;
+                }
+                let eraser = ev.device_tool().is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser);
+                let barrel = state.intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK);
+                // manche Treiber melden Stifttaste+Spitze direkt als Taste 2/3
+                let touching = ev.axis(gdk::AxisUse::Pressure).is_none_or(|p| p > 0.0);
+                let erase = match btn {
+                    1 => Some(eraser || barrel),
+                    2 | 3 if touching && !barrel_only_hover(ev) => Some(true),
+                    _ => None,
+                };
+                if let Some(erase) = erase
+                    && self.press_pen(x, y, erase) {
+                        self.pen_btn.set(btn);
+                        self.canvas.grab_focus();
+                    }
+                Stop
+            }
+            gdk::EventType::MotionNotify => {
+                if self.pen_btn.get() == 0 {
+                    return Proceed;
+                }
+                // verpasstes Abheben (z. B. Fokuswechsel)
+                if self.pen_btn.get() == 1 && !state.contains(gdk::ModifierType::BUTTON1_MASK) {
+                    self.pen_btn.set(0);
+                    self.release(x, y, state);
+                    return Stop;
+                }
+                // alle zwischengespeicherten Punkte nutzen (glattere Linie)
+                for tc in ev.history() {
+                    if tc.flags().contains(gdk::AxisFlags::X | gdk::AxisFlags::Y) {
+                        let a = tc.axes();
+                        if let Some((hx, hy)) = pos(a[1], a[2]) {
+                            self.motion(hx, hy);
+                        }
+                    }
+                }
+                self.motion(x, y);
+                Stop
+            }
+            gdk::EventType::ButtonRelease => {
+                if btn != 0 && btn == self.pen_btn.get() {
+                    self.pen_btn.set(0);
+                    self.motion(x, y);
+                    self.release(x, y, state);
+                }
+                Stop
+            }
+            _ => Proceed,
+        }
+    }
+
     /// Stift auf der Seite: im Auswahlmodus direkt schreiben, sonst das
     /// gewählte Werkzeug; mit Stifttaste radieren
     fn press_pen(self: &Rc<Self>, x: f64, y: f64, erase: bool) -> bool {
@@ -1480,8 +1630,18 @@ impl Doc {
         }
         let Some((page, pt)) = self.view_to_page(&self.st.borrow(), x, y, None) else { return false };
         self.clear_selection();
+        if let Some(id) = self.ink_timer.take() {
+            id.remove();
+        }
+        let version = {
+            let mut st = self.st.borrow_mut();
+            if erase && !st.meta.contains_key(&page) && st.meta_pending.insert(page) {
+                let _ = self.engine.send(Cmd::PageMeta { page });
+            }
+            st.version
+        };
         *self.drag.borrow_mut() = if erase {
-            Drag::Erase { page, hits: Vec::new(), at: pt }
+            Drag::Erase { page, hits: Vec::new(), phits: Vec::new(), at: pt, version }
         } else {
             Drag::Ink { page, pts: vec![pt], color: self.tools.color.for_tool(Tool::Pen) }
         };
@@ -1503,19 +1663,23 @@ impl Doc {
         let r = self.eraser_radius();
         let st = self.st.borrow();
         let mut drag = self.drag.borrow_mut();
-        let Drag::Erase { page, hits, at } = &mut *drag else { return };
+        let Drag::Erase { page, hits, phits, at, .. } = &mut *drag else { return };
         let prev = *at;
         *at = pt;
+        let touches = |s: &[Point]| {
+            s.windows(2).any(|w| seg_dist(prev, pt, w[0], w[1]) <= r) || s.len() == 1 && seg_dist(prev, pt, s[0], s[0]) <= r
+        };
+        for (i, (p, pts, _, _)) in st.ink_pending.iter().enumerate() {
+            if *p == *page && !phits.contains(&i) && touches(pts) {
+                phits.push(i);
+            }
+        }
         let Some(m) = st.meta.get(page) else { return };
         for a in &m.annots {
             if a.ink.is_empty() || hits.contains(&a.idx) || !in_rect(&a.rect, pt, r + 20.0) && !in_rect(&a.rect, prev, r + 20.0) {
                 continue;
             }
-            let hit = a.ink.iter().any(|s| {
-                s.windows(2).any(|w| seg_dist(prev, pt, w[0], w[1]) <= r)
-                    || s.len() == 1 && seg_dist(prev, pt, s[0], s[0]) <= r
-            });
-            if hit {
+            if a.ink.iter().any(|s| touches(s)) {
                 hits.push(a.idx);
             }
         }
@@ -1619,27 +1783,36 @@ impl Doc {
             }
             Drag::Ink { page, mut pts, color } => {
                 if pts.len() == 1 {
+                    // Punkt (z. B. i-Punkt bei der Unterschrift)
                     let p = pts[0];
                     pts.push(Point { x: p.x + 0.3, y: p.y });
                 }
+                // erst nach einer Schreibpause ins PDF: kein Neurendern
+                // zwischen den Strichen einer Unterschrift
+                self.st.borrow_mut().ink_pending.push((page, pts, color, self.tools.width.get()));
+                self.schedule_ink_flush();
+                self.canvas.queue_draw();
+                self.notify();
+            }
+            Drag::Erase { page, hits, mut phits, version, .. } => {
+                self.canvas.set_cursor_from_name(None);
+                phits.sort_unstable();
                 {
                     let mut st = self.st.borrow_mut();
-                    let v = st.version;
-                    st.ghosts.push((page, v, pts.clone(), color, self.tools.width.get()));
+                    for i in phits.into_iter().rev() {
+                        if i < st.ink_pending.len() {
+                            st.ink_pending.remove(i);
+                        }
+                    }
                 }
-                if pts.len() >= 2 {
-                    self.edit(Edit::AddInk { page, strokes: vec![pts], color, width: self.tools.width.get(), opacity: 1.0 });
-                } else if let Some(&p) = pts.first() {
-                    // Punkt (z. B. i-Punkt bei der Unterschrift)
-                    self.edit(Edit::AddInk { page, strokes: vec![vec![p, Point { x: p.x + 0.3, y: p.y }]], color, width: self.tools.width.get(), opacity: 1.0 });
-                }
-            }
-            Drag::Erase { page, hits, .. } => {
-                self.canvas.set_cursor_from_name(None);
-                if !hits.is_empty() {
+                let stale = self.st.borrow().version != version;
+                if !hits.is_empty() && !stale {
                     self.edit(Edit::DeleteAnnots { page, idxs: hits });
+                } else if !self.st.borrow().ink_pending.is_empty() {
+                    self.schedule_ink_flush();
                 }
                 self.canvas.queue_draw();
+                self.notify();
             }
             Drag::Move { page, idx, start, cur } => {
                 let (dx, dy) = (cur.x - start.x, cur.y - start.y);
@@ -2395,29 +2568,12 @@ fn line_quads(chars: &[TextChar], a: usize, b: usize) -> Vec<Quad> {
     out
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum PenMode {
-    None,
-    Write,
-    Erase,
-}
-
 fn is_pen(g: &impl IsA<gtk::EventController>) -> bool {
-    g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Pen)
-        || g.current_event().and_then(|e| e.device_tool()).is_some()
+    g.current_event().is_some_and(|e| event_is_pen(&e))
 }
 
-/// Stift-Eingabe erkennen: Radierer-Ende oder gedrückte Stifttaste = radieren
-fn pen_mode(g: &gtk::GestureDrag) -> PenMode {
-    if !is_pen(g) {
-        return PenMode::None;
-    }
-    let eraser = g.current_event().and_then(|e| e.device_tool()).is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser);
-    let btn = g.current_button();
-    let barrel = g.current_event_state().intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK)
-        || btn == gdk::BUTTON_MIDDLE
-        || btn == gdk::BUTTON_SECONDARY;
-    if eraser || barrel { PenMode::Erase } else { PenMode::Write }
+fn event_is_pen(e: &gdk::Event) -> bool {
+    e.device_tool().is_some() || e.device().is_some_and(|d| d.source() == gdk::InputSource::Pen)
 }
 
 /// Abstand zwischen den Strecken a–b und c–d (ohne Schnitttest; reicht
@@ -2430,4 +2586,9 @@ fn seg_dist(a: Point, b: Point, c: Point, d: Point) -> f32 {
         (p.x - a.x - t * vx).hypot(p.y - a.y - t * vy)
     }
     pt_seg(a, c, d).min(pt_seg(b, c, d)).min(pt_seg(c, a, b)).min(pt_seg(d, a, b))
+}
+
+/// Taste 2/3 ohne Druck = Stifttaste beim Schweben (Wayland)
+fn barrel_only_hover(ev: &gdk::Event) -> bool {
+    ev.axis(gdk::AxisUse::Pressure).is_some_and(|p| p <= 0.0)
 }
